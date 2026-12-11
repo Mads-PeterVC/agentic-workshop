@@ -5,15 +5,15 @@ date: 2026-12-11
 ---
 
 ::: {.callout-note}
-## Status: reviewed, not implemented
+## Status: reviewed and implemented
 Written from agox's source code (commit 49582a6,
 `models/descriptors/fingerprint.py` and its Cython module, and the JAX
 variant), then reviewed. The review is in
-`reviews/review_01_valle_oganov.md`. It reproduced the construction against a
-line-by-line copy of agox's Cython loops and confirmed two agox bugs by that
-copy. Running agox itself (criterion 1) is still to come. The decisions are
-listed at the [end of this post](#decisions-from-review) and are already
-applied to the text above them.
+`reviews/review_01_valle_oganov.md`. The decisions are listed at the
+[end of this post](#decisions-from-review) and are applied to the text above
+them. The implementation is `gpmlip.featurizers`; the
+[notes from implementation](#notes-from-implementation) record what it added
+to this post. The validation document is still to come.
 :::
 
 ## Scope
@@ -489,3 +489,26 @@ $3 \times 10^{-15}$ on five structures. The labels A1–D4 refer to the review.
     commit, used only by the reference script. It also confirms deviations 3
     and 4 on agox itself; the review predicts the numbers given in those
     deviations, and a disagreement would mean the transcription was wrong.
+
+## Notes from implementation
+
+1. **The clamp.** $\cos\theta$ is clamped to $[-1 + \delta, 1 - \delta]$
+   with $\delta = 4\epsilon \approx 9 \times 10^{-16}$, $\epsilon$ the
+   float64 machine precision.
+2. **Two tests beyond the criteria.** All acceptance tests passed on the first
+   implementation, so the implementation was broken on purpose in eleven ways
+   to check that the tests notice. Nine were caught. The two that were not are
+   now tested:
+   - `global_features` must take $V$ from the cell passed to it, not from the
+     batch (decision 9). The derivative tests cannot see this, because they
+     compare autograd with finite differences of the same function.
+   - $\eta_\text{a}$ must scale the atomic angular blocks and leave the global
+     fingerprint unchanged. Every other test uses $\eta_\text{a} = 1$.
+3. **Kink-free test structures.** Lattice constants of 3.0 Å and 4.2 Å are
+   multiples of 0.2 Å and sit exactly on the default radial kinks. The test
+   structures use 3.07 Å and a cell whose lattice distances are at least
+   0.01 Å from a kink, rattled by 0.01 Å. The agox reference structures keep
+   3.0 Å, because criterion 1 involves no derivatives.
+4. **agox itself.** Running agox (the `agox` pixi environment) reproduced
+   the review's prediction for deviation 3 exactly: bins 0–4 receive 0.20,
+   0.35, 0.24, 0.13 and 0.05 of a triplet at $\theta = 0$.

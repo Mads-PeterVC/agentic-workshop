@@ -13,11 +13,16 @@ import pytest
 import torch
 from ase import Atoms
 
+from gpmlip import ValleOganov
 from tests.vo_structures import (
     ETA,
     ETA_ATOMIC,
     RTOL_IDENTITY,
+    RTOL_INVARIANCE,
+    A,
+    B,
     atomic,
+    batch_of,
     cluster,
     cscl,
     featurizer,
@@ -71,3 +76,40 @@ def test_global_from_atomic(name: str) -> None:
 
 def test_global_features_are_float64() -> None:
     assert global_(featurizer(), cscl(0)).dtype == torch.float64
+
+
+def test_global_features_use_the_cell_passed_in() -> None:
+    """A strained cell passed explicitly gives the strained structure's features.
+
+    Stress depends on this: V must come from the cell argument (review B8).
+    """
+    atoms = cscl(0)
+    fz = featurizer()
+    strain = np.array([[0.02, 0.01, 0.0], [0.01, -0.015, 0.005], [0.0, 0.005, 0.01]])
+    deformation = np.eye(3) + strain
+    deformed = atoms.copy()
+    deformed.set_cell(atoms.cell.array @ deformation, scale_atoms=False)
+    deformed.positions = atoms.positions @ deformation
+
+    # Built with a longer cutoff, so that pairs the strain brings inside the
+    # featurizer's cutoff are already edges; the featurizer ignores the rest.
+    batch = batch_of([atoms], fz.cutoff + 0.5)
+    d = torch.as_tensor(deformation)
+    passed = fz.global_features(batch, batch.pos @ d, batch.cell @ d).detach()[0]
+    expected = global_(fz, deformed)
+    scale = float(expected.abs().max())
+    torch.testing.assert_close(passed, expected, rtol=0, atol=RTOL_INVARIANCE * scale)
+
+
+def test_eta_atomic_weights_only_the_atomic_angular_part() -> None:
+    atoms = cluster(0)
+    plain, weighted = featurizer(), ValleOganov((A, B), eta_atomic=2.5)
+    a, w = atomic(plain, atoms), atomic(weighted, atoms)
+    for s in plain.radial_slices.values():
+        assert torch.equal(w[:, s], a[:, s])
+    for s in plain.angular_slices.values():
+        torch.testing.assert_close(w[:, s], 2.5 * a[:, s], rtol=1e-15, atol=0)
+    assert float(a[:, plain.angular_slices[(A, A)]].abs().max()) > 0
+    torch.testing.assert_close(
+        global_(weighted, atoms), global_(plain, atoms), rtol=RTOL_IDENTITY, atol=0
+    )
