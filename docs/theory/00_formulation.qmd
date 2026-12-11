@@ -11,8 +11,12 @@ Reviewed on 2026-12-11. The review is kept at
 experiment and found no physics error. It corrected the cutoff boundary, the
 tolerances and several details of edge construction, and answered the open
 questions; the decisions are recorded at the end of this post, followed by
-notes from the implementation. The validation document is still to be
-written.
+notes from the implementation.
+
+The [validation document](../validation/00_formulation.qmd) confirms the data
+model against ASE, including a physical check of the stress sign and the
+convergence behind the finite-difference tolerance. It corrects no
+expectation in this post.
 :::
 
 ## Scope

@@ -1,0 +1,445 @@
+---
+title: "Milestone 0: data model validation"
+description: "Edges against ASE's neighbour list, a Lennard-Jones reference against ASE's calculator, finite differences, and the cost of building graphs."
+date: 2026-12-11
+---
+
+```{python}
+#| echo: false
+#| warning: false
+import time
+
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+from ase import Atoms, units
+from ase.build import bulk, fcc111, molecule
+from ase.calculators.lj import LennardJones
+from ase.cluster import Icosahedron
+from ase.neighborlist import neighbor_list
+from IPython.display import Markdown
+from matscipy.neighbours import neighbour_list
+from torch_geometric.data import Batch
+
+from gpmlip import (
+    StructureGraph,
+    build_edges,
+    edge_vectors,
+    energy_and_derivatives,
+    lennard_jones,
+)
+
+MARGIN = 1e-9  # Å, pairs this close to a cutoff are left out of comparisons
+
+
+def single(atoms, cutoff):
+    return Batch.from_data_list([StructureGraph.from_atoms(atoms, cutoff)])
+
+
+def ours_edges(atoms, cutoff):
+    batch = single(atoms, cutoff)
+    lengths = edge_vectors(batch, batch.pos, batch.cell).norm(dim=1).tolist()
+    i, j = batch.edge_index.tolist()
+    shifts = [tuple(s) for s in batch.shifts.tolist()]
+    return dict(zip(zip(i, j, shifts), lengths))
+
+
+def ase_edges(atoms, cutoff):
+    i, j, shifts, d = neighbor_list("ijSd", atoms, cutoff)
+    keys = zip(i.tolist(), j.tolist(), [tuple(s) for s in shifts.tolist()])
+    return dict(zip(keys, d.tolist()))
+
+
+def away(edges, cutoff):
+    return {e for e, d in edges.items() if abs(d - cutoff) > MARGIN}
+
+
+def table(header, rows):
+    lines = ["| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
+    lines += ["| " + " | ".join(str(c) for c in row) + " |" for row in rows]
+    return Markdown("\n".join(lines))
+```
+
+This document checks the data model of [milestone 0](../theory/00_formulation.qmd)
+against ASE, the reference for every comparison here. The acceptance tests
+check the same properties on fixed cases. This document adds a larger random
+sample, a physical check of the stress, the convergence behind the
+finite-difference tolerance, and the cost of building graphs.
+
+## Neighbour lists
+
+```{python}
+#| echo: false
+def copper_slab_zero_c():
+    atoms = fcc111("Cu", size=(2, 2, 3), vacuum=6.0)
+    cell = atoms.cell.array.copy()
+    cell[2] = 0.0
+    atoms.set_cell(cell)
+    return atoms
+
+
+def triclinic():
+    cell = np.array([[4.0, 0.0, 0.0], [1.3, 3.8, 0.0], [0.6, 1.1, 4.4]])
+    fractional = np.random.default_rng(0).random((5, 3))
+    return Atoms("Si5", positions=fractional @ cell, cell=cell, pbc=True)
+
+
+wire = Atoms(
+    "Cu4",
+    positions=[[2.5 * k, 0.1 * k, -0.05 * k] for k in range(4)],
+    cell=[[10.0, 0, 0], [0, 0, 0], [0, 0, 0]],
+    pbc=[True, False, False],
+)
+structures = [
+    ("benzene (zero cell)", molecule("C6H6"), 3.0),
+    ("Cu fcc primitive", bulk("Cu", "fcc", a=3.6), 6.0),
+    ("Cu(111) slab, vacuum", fcc111("Cu", size=(2, 2, 3), vacuum=6.0), 4.0),
+    ("Cu(111) slab, zero c", copper_slab_zero_c(), 4.0),
+    ("Cu wire, 1D periodic", wire, 4.6),
+    ("Si5 triclinic", triclinic(), 5.0),
+]
+
+rows = []
+for name, atoms, cutoff in structures:
+    ours, ref = ours_edges(atoms, cutoff), ase_edges(atoms, cutoff)
+    same = away(ours, cutoff) == away(ref, cutoff)
+    assert same, name
+    self_images = sum(i == j for i, j, _ in ours)
+    pbc = "".join("T" if p else "F" for p in atoms.pbc)
+    rows.append((name, pbc, cutoff, len(ours), self_images, "yes" if same else "NO"))
+table(["structure", "pbc", "cutoff (Å)", "edges", "self-images", "equal to ASE"], rows)
+```
+
+Every edge set equals ASE's. This includes the cases that need the
+search-cell replacement: the molecule with a zero cell, the slab with a zero
+third vector and the wire with two. It also includes the primitive copper
+cell, where every edge is to a periodic image of the single atom.
+
+```{python}
+#| echo: false
+rng = np.random.default_rng(2026)
+n_random, n_mismatch, n_atoms_total = 500, 0, 0
+for _ in range(n_random):
+    n = int(rng.integers(1, 7))
+    cell = np.diag(rng.uniform(2.5, 6.0, 3)) + rng.uniform(-1, 1, (3, 3)) * (
+        1 - np.eye(3)
+    )
+    atoms = Atoms(
+        f"H{n}",
+        positions=rng.uniform(-0.5, 1.5, (n, 3)) @ cell,
+        cell=cell,
+        pbc=rng.random(3) < 0.5,
+    )
+    if len(neighbor_list("i", atoms, 0.3)):
+        continue  # near-coincident atoms are an error by design
+    cutoff = float(rng.uniform(1.0, 4.5))
+    n_atoms_total += n
+    if away(ours_edges(atoms, cutoff), cutoff) != away(ase_edges(atoms, cutoff), cutoff):
+        n_mismatch += 1
+assert n_mismatch == 0
+```
+
+Over `{python} n_random` random cells with random periodicity, atoms up to
+half a cell outside the cell and random cutoffs, the edge sets differ from
+ASE's in `{python} n_mismatch` cases.
+
+### The cutoff boundary
+
+```{python}
+#| echo: false
+sc = Atoms("H", positions=[[0, 0, 0]], cell=2.0 * np.eye(3), pbc=True)
+rc = 2 * np.sqrt(2)  # the 12 second neighbours sit exactly here
+n_ase = len(neighbor_list("i", sc, rc))
+n_matscipy = len(neighbour_list("i", sc, rc))
+n_ours = len(ours_edges(sc, rc))
+assert n_ours == n_ase == 6 and n_matscipy > n_ase
+```
+
+In simple cubic with $a = 2$ Å and $r_\text{cut} = 2\sqrt{2}$ Å, the second
+neighbours sit exactly at the cutoff. ASE gives `{python} n_ase` edges and
+matscipy `{python} n_matscipy`: matscipy includes pairs at the cutoff, ASE does
+not. gpmlip gives `{python} n_ours`, because it recomputes the lengths and keeps
+only $|\mathbf{d}_e| < r_\text{cut}$. This was found by the review. The
+comparisons above leave out pairs within $10^{-9}$ Å of the cutoff for this
+reason; for the structures shown, no pair is that close.
+
+## Lennard-Jones against ASE
+
+The reference energy uses argon parameters, $\sigma = 3.4$ Å,
+$\epsilon = 0.0104$ eV and $r_\text{cut} = 3\sigma$.
+
+```{python}
+#| echo: false
+SIGMA, EPSILON, R_CUT, A_AR = 3.4, 0.0104, 10.2, 5.26
+
+
+def lj(batch, pos, cell):
+    return lennard_jones(batch, pos, cell, sigma=SIGMA, epsilon=EPSILON, r_cut=R_CUT)
+
+
+def ase_lj(atoms, stress):
+    atoms = atoms.copy()
+    atoms.calc = LennardJones(sigma=SIGMA, epsilon=EPSILON, rc=R_CUT, smooth=False)
+    out = {"energy": np.array([atoms.get_potential_energy()]), "forces": atoms.get_forces()}
+    if stress:
+        out["stress"] = atoms.get_stress(voigt=False)[None]
+    return out
+
+
+def scales(atoms):
+    r = neighbor_list("d", atoms, R_CUT)
+    s6 = (SIGMA / r) ** 6
+    du = np.abs(4 * EPSILON * (-12 * s6**2 + 6 * s6) / r)
+    volume = abs(np.linalg.det(atoms.cell.array)) if atoms.cell.rank == 3 else np.nan
+    return {
+        "energy": np.abs(4 * EPSILON * (s6**2 - s6)).sum(),
+        "forces": du.sum(),
+        "stress": (du * r).sum() / volume,
+    }
+
+
+def rattled(atoms, seed):
+    atoms.rattle(stdev=0.03, seed=seed)
+    return atoms
+
+
+argon = [
+    ("Ar13 icosahedron", rattled(Icosahedron("Ar", 2, latticeconstant=A_AR), 1), False),
+    ("Ar fcc primitive", bulk("Ar", "fcc", a=A_AR), True),
+    ("Ar fcc cubic, rattled", rattled(bulk("Ar", "fcc", a=A_AR, cubic=True), 2), True),
+    ("Ar(111) slab, rattled", rattled(fcc111("Ar", (2, 2, 3), a=A_AR, vacuum=8.0), 3), True),
+]
+
+rows, worst = [], 0.0
+for name, atoms, has_stress in argon:
+    ours = energy_and_derivatives(lj, single(atoms, R_CUT), forces=True, stress=has_stress)
+    ref, scale = ase_lj(atoms, has_stress), scales(atoms)
+    cells = [name, f"{ref['energy'][0]:.6f}"]
+    for key in ("energy", "forces", "stress"):
+        if key not in ref:
+            cells.append("–")
+            continue
+        deviation = np.abs(ours[key].numpy().reshape(ref[key].shape) - ref[key]).max()
+        relative = deviation / scale[key]
+        worst = max(worst, relative)
+        cells.append(f"{relative:.1e}")
+    rows.append(cells)
+assert worst < 1e-12
+table(["structure", "E (eV)", "energy", "forces", "stress"], rows)
+```
+
+The last three columns give the largest absolute deviation from ASE divided by
+the sum of the magnitudes of the pair terms. That is the scale used in the
+tolerance, which allows $10^{-12}$. The worst value is
+`{python} f"{worst:.1e}"`, so the two implementations agree to rounding. That
+includes the perfect crystal, whose forces vanish by symmetry, and the slab,
+whose stress is divided by the volume including the vacuum.
+
+### Equation of state and the sign of the stress
+
+```{python}
+#| echo: false
+def eos_point(a):
+    atoms = bulk("Ar", "fcc", a=a)
+    out = energy_and_derivatives(lj, single(atoms, R_CUT), forces=False, stress=True)
+    pressure = -torch.diagonal(out["stress"][0]).sum().item() / 3
+    ref = ase_lj(atoms, stress=True)
+    ref_pressure = -np.trace(ref["stress"][0]) / 3
+    return out["energy"].item(), pressure, ref["energy"][0], ref_pressure
+
+
+lattice = np.linspace(4.95, 6.0, 211)
+eos = np.array([eos_point(a) for a in lattice])
+eos_deviation = np.abs(eos[:, :2] - eos[:, 2:]).max(axis=0)
+
+# Shells cross the cutoff at a = r_cut * sqrt(2 / n); n = 8 and n = 7 bracket
+# the minimum, so E(a) is smooth and p(a) continuous between them.
+low, high = R_CUT * np.sqrt(2 / 8) + 1e-3, R_CUT * np.sqrt(2 / 7) - 1e-3
+
+
+def golden_minimum(f, lo, hi, tol=1e-10):
+    g = (np.sqrt(5) - 1) / 2
+    while hi - lo > tol:
+        c, d = hi - g * (hi - lo), lo + g * (hi - lo)
+        lo, hi = (lo, d) if f(c) < f(d) else (c, hi)
+    return (lo + hi) / 2
+
+
+def bisect_zero(f, lo, hi, tol=1e-12):
+    while hi - lo > tol:
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if f(mid) > 0 else (lo, mid)
+    return (lo + hi) / 2
+
+
+a_min = golden_minimum(lambda a: eos_point(a)[0], low, high)
+a_zero = bisect_zero(lambda a: eos_point(a)[1], low, high)
+compressed, stretched = eos_point(low)[1], eos_point(high)[1]
+assert abs(a_min - a_zero) < 1e-6
+assert compressed > 0 > stretched
+assert eos_deviation.max() < 1e-12
+```
+
+```{python}
+#| echo: false
+#| label: fig-eos
+#| fig-cap: "Energy and pressure of fcc argon against the lattice constant, from gpmlip (lines) and ASE (dots, every fifth point). Dashed lines: where shells of neighbours cross the cutoff. The dotted line marks the energy minimum, where the pressure is zero."
+fig, (top, bottom) = plt.subplots(2, 1, sharex=True, figsize=(7, 5.5))
+top.plot(lattice, eos[:, 0], color="C0", label="gpmlip")
+top.plot(lattice[::5], eos[::5, 2], "o", color="C1", ms=3, label="ASE")
+bottom.plot(lattice, eos[:, 1] / units.GPa, color="C0")
+bottom.plot(lattice[::5], eos[::5, 3] / units.GPa, "o", color="C1", ms=3)
+bottom.axhline(0, color="grey", lw=0.8)
+for n in range(6, 11):
+    a_cross = R_CUT * np.sqrt(2 / n)
+    if lattice[0] < a_cross < lattice[-1]:
+        for ax in (top, bottom):
+            ax.axvline(a_cross, color="grey", ls="--", lw=0.6)
+for ax in (top, bottom):
+    ax.axvline(a_min, color="C2", ls=":", lw=1.2)
+top.set_ylabel("energy per atom (eV)")
+bottom.set_ylabel("pressure (GPa)")
+bottom.set_xlabel("lattice constant $a$ (Å)")
+top.legend(frameon=False)
+fig.tight_layout()
+```
+
+The curves in @fig-eos agree with ASE to within
+`{python} f"{eos_deviation[0]:.0e}"` eV in energy and
+`{python} f"{eos_deviation[1]:.0e}"` eV/Å³ in pressure, over the whole range.
+The energy is lowest at $a =$ `{python} f"{a_min:.6f}"` Å, and the pressure
+from the stress is zero at $a =$ `{python} f"{a_zero:.6f}"` Å. The two agree,
+as $p = -\partial E / \partial V$ requires, and the pressure is positive under
+compression and negative under tension. This checks the sign and the volume in
+the [stress formula](../theory/00_formulation.qmd#positions-and-cell-reach-models-in-one-place)
+physically, not only against ASE's convention. The dashed lines mark where a
+shell of neighbours crosses the cutoff. There the energy stays continuous,
+because each pair term is shifted to zero at the cutoff, but its derivative
+jumps (`smooth=False`); the jump is too small to see at this scale. The
+search for the minimum and the zero of the pressure stays between two
+crossings, where both are smooth.
+
+## Finite differences
+
+```{python}
+#| echo: false
+def fd_errors(atoms, steps):
+    batch = single(atoms, R_CUT)
+    exact = energy_and_derivatives(lj, batch, forces=True, stress=True)
+    pos, cell = batch.pos, batch.cell
+    volume = abs(np.linalg.det(atoms.cell.array))
+    energy = lambda p, c: lj(batch, p, c).sum().item()  # noqa: E731
+    errors = []
+    for h in steps:
+        force_error = 0.0
+        for k in range(len(atoms)):
+            for x in range(3):
+                step = torch.zeros_like(pos)
+                step[k, x] = h
+                fd = -(energy(pos + step, cell) - energy(pos - step, cell)) / (2 * h)
+                force_error = max(force_error, abs(exact["forces"][k, x].item() - fd))
+        stress_error = 0.0
+        for a in range(3):
+            for b in range(3):
+                strain = torch.zeros(3, 3, dtype=torch.float64)
+                strain[a, b] = h
+                plus, minus = torch.eye(3) + strain, torch.eye(3) - strain
+                diff = energy(pos @ plus, cell @ plus) - energy(pos @ minus, cell @ minus)
+                fd = diff / (2 * h) / volume
+                stress_error = max(stress_error, abs(exact["stress"][0, a, b].item() - fd))
+        errors.append((force_error, stress_error))
+    return np.array(errors)
+
+
+steps = np.logspace(-6, -2, 17)
+fd = {name: fd_errors(atoms, steps) for name, atoms, s in argon[2:]}
+at_test_step = {name: e[np.argmin(np.abs(steps - 1e-4))] for name, e in fd.items()}
+i2, i3 = np.argmin(np.abs(steps - 1e-2)), np.argmin(np.abs(steps - 1e-3))
+worst_fd = max(e.max() for e in at_test_step.values())
+fd_margin = 1e-6 / worst_fd
+for name, e in fd.items():
+    assert np.all(at_test_step[name] < 1e-6), name
+    assert np.all(e[i2] / e[i3] > 50), name  # h^2 truncation: factor 100
+```
+
+```{python}
+#| echo: false
+#| label: fig-fd
+#| fig-cap: "Largest deviation between autograd and central finite differences against the step, for forces (eV/Å, solid) and stress (eV/Å³, dashed). Grey: the acceptance tolerance 10⁻⁶ and the test step 10⁻⁴; dotted: slope h²."
+fig, ax = plt.subplots(figsize=(7, 4))
+for (name, e), color in zip(fd.items(), ("C0", "C1")):
+    ax.loglog(steps, e[:, 0], "-o", color=color, ms=3, label=f"{name}, forces")
+    ax.loglog(steps, e[:, 1], "--s", color=color, ms=3, label=f"{name}, stress")
+reference = fd[argon[2][0]][i2, 0] * (steps / steps[i2]) ** 2
+ax.loglog(steps, reference, ":", color="grey", label="$h^2$")
+ax.axhline(1e-6, color="grey", lw=0.8)
+ax.axvline(1e-4, color="grey", lw=0.8)
+ax.set_xlabel("step $h$ (Å, or strain)")
+ax.set_ylabel("max |autograd − finite difference|")
+ax.legend(frameon=False, fontsize=8)
+fig.tight_layout()
+```
+
+For steps from $10^{-2}$ down to about $10^{-5}$ the error falls as $h^2$,
+the truncation error of central differences. Below that, rounding takes over:
+the force error stops falling and grows again, and the stress error levels off
+near $10^{-12}$. At the test step $h = 10^{-4}$ the largest error is
+`{python} f"{worst_fd:.0e}"`, a factor of `{python} f"{fd_margin:.0f}"` inside
+the tolerance of $10^{-6}$, and well inside the $h^2$ region. The tolerance is
+therefore set by truncation, as the theory post argued, with a wide margin for
+both structures.
+
+## The cost of building graphs
+
+```{python}
+#| echo: false
+sizes, per_atom, edges_per_atom = [], [], []
+for n in range(1, 6):
+    atoms = bulk("Si", "diamond", a=5.43, cubic=True).repeat(n)
+    args = (atoms.positions, atoms.cell.array, atoms.pbc, 6.0)
+    build_edges(*args)  # warm-up
+    times = []
+    for _ in range(5):
+        start = time.perf_counter()
+        edge_index, _ = build_edges(*args)
+        times.append(time.perf_counter() - start)
+    sizes.append(len(atoms))
+    per_atom.append(np.median(times) / len(atoms))
+    edges_per_atom.append(edge_index.shape[1] / len(atoms))
+bytes_per_atom = edges_per_atom[-1] * (2 * 8 + 3 * 8)
+table(
+    ["atoms", "edges per atom", "build time per atom (µs)"],
+    [(s, f"{e:.0f}", f"{t * 1e6:.1f}") for s, e, t in zip(sizes, edges_per_atom, per_atom)],
+)
+```
+
+Building the edges of diamond silicon at a 6 Å cutoff takes about
+`{python} f"{per_atom[-1] * 1e6:.0f}"` µs per atom for
+`{python} sizes[-1]` atoms on the machine that rendered this page. With
+`{python} f"{edges_per_atom[-1]:.0f}"` edges per atom, the edges take about
+`{python} f"{bytes_per_atom / 1e3:.1f}"` kB per atom (two int64 indices and
+three int64 shifts per edge). For milestone 4 this means building graphs on
+demand is cheap compared with what the featurizer will cost. Keeping the edges
+of a dataset of millions of structures in memory is not an option, which is
+why construction is a pure per-structure function.
+
+## Interpretation
+
+The data model does what the theory post specifies:
+
+- Edges agree with ASE on molecules, crystals with self-images, slabs, a wire
+  and random cells. That includes the cases matscipy cannot handle alone
+  (singular cells) and the boundary case where it differs from ASE.
+- The Lennard-Jones reference, evaluated through `edge_vectors` and
+  `energy_and_derivatives`, matches ASE's calculator to rounding for energy,
+  forces and stress. The equation of state shows that the stress has the
+  physical sign and volume, independently of ASE.
+- Autograd forces and stress agree with finite differences, and the error
+  behaves as expected: $h^2$ truncation, then rounding. The acceptance
+  tolerance has a wide margin at the test step.
+- Building graphs is cheap, which supports the plan to build them on demand
+  in milestone 4.
+
+Nothing here contradicts the theory post. The one deviation from its text,
+reading labels with `check_state` rather than `get_property`, was found during
+implementation and is recorded in the post.
