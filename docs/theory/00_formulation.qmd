@@ -52,7 +52,18 @@ All model variants are one pipeline with swappable parts.
 
 4. **Observations as linear functionals.** Energies are weighted sums of
    $\varepsilon$, and forces are $F = -\partial E / \partial \mathbf{r}$. Both
-   are linear## Data model
+   are linear in $\varepsilon$, so they are jointly Gaussian with it. Forces
+   are obtained by autograd, never by hand-written chain rules.
+
+5. **Inference.**
+   - exact: all observation covariances; force training needs second
+     derivatives of the kernel
+   - projected process: covariances with $m$ inducing unit features only;
+     force training needs first derivatives, and the cost is linear in the
+     number of observations
+   - variational (SVGP): minibatched, for the largest datasets
+
+## Data model
 
 ### The graph of one structure
 
@@ -243,21 +254,6 @@ These are the acceptance criteria for milestone 0.
   is about $h^2 |E'''| / 6$; the test structures keep all distances above
   $0.9\,\sigma$ so that $|E'''|$ stays moderate. To be confirmed in review.
 - Geometric invariance: $10^{-12}$ Å, rounding in the rotation.
-
- inducing unit features only;
-     force training needs first derivatives, and the cost is linear in the
-     number of observations
-   - variational (SVGP): minibatched, for the largest datasets
-
-## Data model
-
-To be written: the fields of the graph and batch container (quail-compatible,
-built with matscipy), conversion from ASE `Atoms`, and how displacements are
-formed in torch so that autograd gives forces and stress.
-
-## Invariants and checks
-
-To be written with the data model.
 
 ## Open questions
 
