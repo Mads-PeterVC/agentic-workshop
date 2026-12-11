@@ -5,12 +5,18 @@ date: 2026-12-11
 ---
 
 ::: {.callout-note}
-## Status: reviewed, not implemented
+## Status: reviewed and implemented
 Reviewed on 2026-12-11. The review is kept at
 `reviews/review_00_formulation.md`. It checked the library behaviour by
 experiment and found no physics error. It corrected the cutoff boundary, the
 tolerances and several details of edge construction, and answered the open
-questions; the decisions are recorded at the end of this post.
+questions; the decisions are recorded at the end of this post, followed by
+notes from the implementation.
+
+The [validation document](../validation/00_formulation.qmd) confirms the data
+model against ASE, including a physical check of the stress sign and the
+convergence behind the finite-difference tolerance. It corrects no
+expectation in this post.
 :::
 
 ## Scope
@@ -110,7 +116,7 @@ model) owns its cutoff $r_c$. The graph records the cutoff its edges were
 built with, and every consumer
 
 1. checks that `cutoff` $\ge r_c$ for every graph it receives, and raises an
-   error otherwise, as quail does;
+   error otherwise, as quail does (`check_cutoff(batch, r_c)`);
 2. uses only the edges with $|\mathbf{d}_e| < r_c$, computed by itself.
 
 A graph built with a longer cutoff than needed then costs only time, and one
@@ -207,6 +213,8 @@ from these vectors and never from `batch.pos` directly.
 
 **Forces.** The model detaches `pos`, sets `requires_grad` and evaluates
 $\mathbf{F}_i = -\partial E / \partial \mathbf{r}_i$ by autograd.
+`energy_and_derivatives(energy_fn, batch, forces, stress)` does this, and the
+stress below, for any energy function `energy_fn(batch, pos, cell)`.
 
 **Stress.** Each graph gets a strain leaf $\varepsilon$, a full $3 \times 3$
 tensor of zeros (shape `(n_graphs, 3, 3)` for a batch), which is symmetrized,
@@ -235,10 +243,13 @@ builds them from `shifts` and `cell` in torch.
 ### Conversion from and to ASE
 
 `StructureGraph.from_atoms(atoms, cutoff)` copies numbers, positions, cell and
-pbc, builds the edges, and reads labels from the attached calculator with
-`calc.get_property(name, atoms, allow_calculation=False)`. That returns nothing
-when a value is absent or stale. `calc.results` would keep values from before
-the atoms moved. A label that is not available is masked.
+pbc, builds the edges, and reads labels from the attached calculator's stored
+results, but only if `calc.check_state(atoms)` reports no change since they
+were computed. `calc.results` alone would keep values from before the atoms
+moved. `calc.get_property(name, atoms, allow_calculation=False)` would also
+mask stale values, but for a live calculator it empties the stored results as a
+side effect, so building a graph would change the user's calculator. It never
+triggers a calculation. A label that is not available is masked.
 
 - **Energy** is the force-consistent energy: `free_energy` when the calculator
   provides it, otherwise `energy`. For smeared DFT the forces are derivatives
@@ -430,3 +441,14 @@ below record what changed.
 14. The roadmap's data-model entry was corrected, and "built on gpytorch" was
     removed from `pyproject.toml`, the README, `CLAUDE.md` and the package
     docstring (A9).
+
+## Notes from implementation
+
+1. Labels are read with `calc.check_state` and the stored results, not with
+   `calc.get_property`, which for a live calculator empties its results when
+   the atoms have moved. Same behaviour, no side effect; a test covers it.
+2. The functions the post describes without naming are `check_cutoff` (the
+   consumer's check) and `energy_and_derivatives` (forces and stress).
+3. The shift vector $\mathbf{S}_e C$ is computed as an elementwise product
+   summed over three terms rather than a batched matrix product, so that an
+   edge's vector does not depend on the batch it is in (criterion 4).
