@@ -6,6 +6,7 @@ website:
   sidebar:
     contents:
       - index.qmd
+      - roadmap.qmd
       - section: "Validation"
         contents: validation/*.qmd
 

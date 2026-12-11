@@ -1,0 +1,100 @@
+---
+title: "Roadmap"
+---
+
+The goal is a general Gaussian-process (GP) potential that scales to 100k+
+training structures and can use graph neural network (GNN) embeddings as
+features. The milestones climb a ladder of inference methods, exact → projected
+process → variational, so each rung can be checked against the one below it.
+
+Each milestone is done when its code is tested and it has a validation document
+in `validation/`.
+
+## Decisions
+
+| Decision | Choice | Reason |
+|---|---|---|
+| GP layer | Plain torch; GPyTorch reconsidered at milestone 6 | Observations are sums and derivatives over atoms (linear functionals), which GPyTorch's one-input-per-observation model does not express. agox-chg shows a hand-written torch layer works. |
+| Precision | float64 by default | Cholesky factorizations and marginal likelihoods are fragile in float32. |
+| Data model | torch-geometric `Data`/`Batch` with `pos`, `edge_index`, `shift_vectors`, `cell`, `batch`, built with matscipy | Same conventions as quail. The neighbour list only gives indices; displacements are computed in torch, so autograd gives forces and stress. |
+| Relation to quail | Standalone; quail is an optional featurizer | GP fitting (solves, streamed accumulation, marginal likelihood) differs from quail's Lightning training loop and keeps dependencies light. A quail head can wrap a fitted gpmlip model later. |
+| Relation to agox | No adapter planned | Any adaptation is done in agox. |
+| Large-scale benchmark | MPtrj | Energies and forces for ~1.5M structures; the training set of CHGNet, so it connects to agox-chg. |
+
+## Milestones
+
+### 0. Spec and data model
+
+The formulation in [the spec](index.qmd) with notation, the graph and batch
+container, and conversion from ASE `Atoms`.
+
+*Validation:* edges and shift vectors match `ase.neighborlist` on periodic and
+non-periodic structures.
+
+### 1. Descriptors
+
+Valle–Oganov fingerprint, global and an atomic variant, in torch. Featurizer
+interface: batch → atomic features `(n_atoms, d)`.
+
+*Validation:* values match agox's fingerprint; autograd gradients match finite
+differences; invariant under translation, rotation and permutation.
+
+### 2. Exact GP, energy training
+
+Aggregation into units (global, species, atomic) with weights; kernels with
+bounded, log-transformed hyperparameters; marginal likelihood optimization;
+forces and their uncertainty by autograd at prediction; ASE calculator.
+
+*Validation:* matches scikit-learn's `GaussianProcessRegressor` for a global
+descriptor; forces equal −∇E by finite differences.
+
+### 3. Exact GP, force training
+
+Force observations in the exact GP; the force–force covariance needs second
+derivatives (double backward). The small-data reference rung.
+
+*Validation:* recovers a known analytic potential (e.g. Lennard-Jones
+clusters) better with forces than without.
+
+### 4. Projected process
+
+Energy and force observations against inducing atomic environments; only
+first derivatives are needed. Streamed accumulation of `Φᵀ Σ⁻¹ Φ`,
+`Φᵀ Σ⁻¹ y` and `yᵀ Σ⁻¹ y` over minibatches; the marginal likelihood from these
+in O(n m²) time and O(m²) memory; inducing-point selection (random, CUR);
+projected-process variance. MPtrj loading and featurizing.
+
+*Validation:* equals the exact GP when the inducing points are all training
+environments; streamed and dense marginal likelihoods agree; first MPtrj
+learning curves.
+
+### 5. Frozen GNN features
+
+quail representations (pretrained MACE and ORB) as featurizers behind an
+optional adapter.
+
+*Validation:* accuracy against Valle–Oganov features on the same data.
+
+### 6. Variational GP (SVGP)
+
+Minibatched stochastic variational inference with structure-level energy and
+force observations. Starts with a spike comparing GPyTorch's variational
+machinery against a plain-torch implementation.
+
+*Validation:* agrees with the projected process at mid size; benchmark on
+100k+ MPtrj structures.
+
+### 7. Joint GNN and GP training
+
+The GNN trained through the GP objective, as an option next to frozen features.
+Watch for the overfitting and feature collapse known from deep kernel learning
+(Ober, Rasmussen & van der Wilk, 2021).
+
+*Validation:* compared against frozen features on held-out data.
+
+### 8. Ensemble uncertainty
+
+Ensembles from perturbed priors and targets, sharing one factorization, as in
+agox's `SparseGPREnsemble`.
+
+*Validation:* calibration of ensemble and projected-process uncertainties.

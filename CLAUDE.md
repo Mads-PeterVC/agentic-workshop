@@ -19,6 +19,7 @@ Correctness first, then speed.
 ## Conventions
 - Units as in ASE: energies in eV, positions in Å, forces in eV/Å
 - Positions and forces have shape (n_atoms, 3)
+- float64 by default; float32 only where a milestone says so
 - Type-annotate all functions
 - One commit per logical change; the message says why
 - Add dependencies with `pixi add --pypi <package>` so they go in pyproject.toml
