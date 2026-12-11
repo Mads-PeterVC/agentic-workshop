@@ -9,12 +9,13 @@ import numpy as np
 import pytest
 import torch
 from ase import Atoms
+from ase.calculators.lj import LennardJones
 from ase.calculators.singlepoint import SinglePointCalculator
 from ase.constraints import FixAtoms
 from ase.stress import voigt_6_to_full_3x3_stress
 
 from gpmlip import StructureGraph
-from tests.structures import NEIGHBOUR_CASES, Case, copper_slab
+from tests.structures import NEIGHBOUR_CASES, Case, argon_crystal, copper_slab
 
 CASE_IDS = [case.name for case in NEIGHBOUR_CASES]
 
@@ -106,3 +107,16 @@ def test_forces_on_fixed_atoms_are_the_raw_ones() -> None:
     graph = StructureGraph.from_atoms(atoms, 4.0)
     assert torch.equal(graph.forces, torch.as_tensor(raw))
     assert graph.force_mask.all()
+
+
+def test_reading_labels_leaves_the_calculator_unchanged() -> None:
+    # A live calculator's get_property empties its results when the atoms have
+    # moved; building a graph must not do that to the user's calculator.
+    atoms = argon_crystal()
+    atoms.calc = LennardJones(sigma=3.4, epsilon=0.0104, rc=10.2)
+    atoms.get_potential_energy()
+    stored = sorted(atoms.calc.results)
+    atoms.positions[0] += 0.1
+    graph = StructureGraph.from_atoms(atoms, 10.2)
+    assert graph.has_energy.tolist() == [False]
+    assert sorted(atoms.calc.results) == stored
