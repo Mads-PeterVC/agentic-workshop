@@ -1,0 +1,335 @@
+---
+title: "Milestone 1: Valle–Oganov fingerprints"
+description: "The featurizer interface, an atomic Valle–Oganov fingerprint, and the global fingerprint of agox expressed through it."
+date: 2026-12-11
+---
+
+::: {.callout-warning}
+## Status: draft, not reviewed
+Written from agox's source code (agox 3.x, `models/descriptors/fingerprint.py`
+and its Cython module, and the JAX variant). Two suspected bugs in agox's
+Cython implementation were found by reading and are not yet confirmed by
+running agox (see [Deviations from agox](#deviations-from-agox)). The post is
+reviewed before any code for milestone 1 is written.
+:::
+
+## Scope
+
+Milestone 1 adds the first featurizers: functions from a batch of graphs to
+features, differentiable with respect to positions and cell through
+`edge_vectors` (milestone 0). It defines
+
+- the **featurizer interface** that every later featurizer (milestone 5: quail
+  GNNs) implements,
+- an **atomic Valle–Oganov fingerprint**: radial and angular distribution
+  features around each atom,
+- the **global Valle–Oganov fingerprint** as agox computes it, expressed
+  exactly as a linear function of the summed atomic fingerprints.
+
+The reference is agox's default `Fingerprint`, the Cython implementation. Its
+features are reproduced except for the deliberate deviations listed below.
+
+Out of scope: aggregation into units and the use of these features in a GP
+(milestone 2), other descriptors, and performance beyond what tests and
+validation on laptop-sized data need. Derivatives are by autograd only; agox's
+hand-written feature gradients are not ported.
+
+## Units and conventions
+
+As in milestone 0: positions in Å, float64. Angles are in radians. Atomic
+radial features have units of Å⁻³, atomic angular features are
+dimensionless, and global features are dimensionless.
+
+## The featurizer interface
+
+A featurizer has
+
+- `species`: the sorted atomic numbers it accepts. They fix the feature
+  layout, so every structure gets features of the same length whatever its
+  composition. A structure containing another species is an error.
+- `cutoff`: the longest edge it needs, in Å. It calls
+  `check_cutoff(batch, cutoff)` and uses only edges shorter than its own
+  cutoffs (milestone 0).
+- `dim`: the length of its feature vectors.
+- `__call__(batch, pos, cell) -> (n_atoms, dim)`: atomic features, computed
+  from `edge_vectors(batch, pos, cell)` and `batch.numbers` only.
+
+The global fingerprint is not a separate featurizer. It is a function of the
+atomic features of a structure (see [Global fingerprint](#global-fingerprint)),
+so it is provided as `global_features(batch, pos, cell) -> (n_graphs,
+dim_global)` on the same class. Milestone 2 uses it as the global aggregation
+for this featurizer.
+
+## Parameters
+
+The defaults are those of agox's `Fingerprint`:
+
+| Symbol | agox name | Default | Meaning |
+|---|---|---|---|
+| $r_\text{r}$ | `rc1` | 6 Å | radial cutoff: end of the radial bins |
+| $\Delta$ | `binwidth` | 0.2 Å | radial bin width |
+| $\sigma_\text{r}$ | `sigma1` | 0.2 Å | radial Gaussian width |
+| $r_\text{a}$ | `rc2` | 4 Å | angular cutoff |
+| $N_\theta$ | `Nbins` | 30 | number of angular bins on $[0, \pi]$ |
+| $\sigma_\theta$ | `sigma2` | 0.2 rad | angular Gaussian width |
+| $\gamma$ | `gamma` | 2 | steepness of the angular cutoff function |
+| $\eta$ | `eta` | 20 | weight of the angular part in the global fingerprint |
+| $n_\sigma$ | `nsigma` | 4 | Gaussians are truncated at $\pm n_\sigma \sigma$ |
+
+There are $N_\text{r} = \lceil r_\text{r} / \Delta \rceil$ radial bins, bin
+$b$ covering $[b\Delta, (b+1)\Delta)$, and $N_\theta$ angular bins of width
+$\Delta_\theta = \pi / N_\theta$. The featurizer's cutoff is
+$\max(r_\text{r} + n_\sigma \sigma_\text{r},\; r_\text{a})$: a pair up to
+$n_\sigma \sigma_\text{r}$ beyond $r_\text{r}$ still puts the tail of its
+Gaussian into the last bins.
+
+$\gamma \ge 1$ is required. agox also allows $\gamma = 0$, a step at
+$r_\text{a}$, which makes energies discontinuous and forces meaningless.
+
+## Smearing
+
+A value $x$ (a distance or an angle) is spread over bins with a Gaussian of
+width $\sigma$, truncated at $\pm n_\sigma \sigma$ and renormalized to unit
+mass. Its weight in the interval $[l, u)$ is
+
+$$
+w_{[l,u)}(x) = \frac{\operatorname{erf}\!\left(\frac{\operatorname{clip}(u - x)}{\sigma\sqrt{2}}\right)
+- \operatorname{erf}\!\left(\frac{\operatorname{clip}(l - x)}{\sigma\sqrt{2}}\right)}
+{2 \operatorname{erf}(n_\sigma / \sqrt{2})},
+$$ {#eq-smearing}
+
+where $\operatorname{clip}$ restricts its argument to
+$[-n_\sigma\sigma, n_\sigma\sigma]$. This is agox's Cython smearing
+(`smearing_norm` and the clipped `erfarg`).
+
+## Atomic fingerprint
+
+Let atom $i$ have species $A$. All sums run over the edges with centre $i$
+(`edge_index[0]`, milestone 0), with length $r_e = |\mathbf{d}_e|$.
+
+**Radial part.** For each neighbour species $B$ and radial bin $b$,
+
+$$
+\rho_i^{B}(b) = \sum_{e:\; Z_{j(e)} = B,\; r_e < r_\text{r} + n_\sigma\sigma_\text{r}}
+\frac{w_{[b\Delta,\,(b+1)\Delta)}(r_e)}{4\pi r_e^2 \Delta} .
+$$ {#eq-radial}
+
+**Angular part.** For each unordered pair of neighbour species $B \le C$ and
+angular bin $b$,
+
+$$
+\alpha_i^{BC}(b) = \sum_{\{e, e'\}} f_\text{c}(r_e)\, f_\text{c}(r_{e'})\;
+\tilde{w}_b(\theta_{ee'}),
+\qquad \cos\theta_{ee'} = \frac{\mathbf{d}_e \cdot \mathbf{d}_{e'}}{r_e\, r_{e'}},
+$$ {#eq-angular}
+
+over unordered pairs of distinct edges $e \ne e'$ of atom $i$, both shorter
+than $r_\text{a}$, whose neighbour species are $\{B, C\}$. Two edges to
+different images of the same atom are distinct. The cutoff function is
+
+$$
+f_\text{c}(r) = 1 + \gamma \left(\frac{r}{r_\text{a}}\right)^{\gamma+1}
+- (\gamma+1) \left(\frac{r}{r_\text{a}}\right)^{\gamma}
+\quad (r < r_\text{a}), \qquad f_\text{c}(r) = 0 \quad (r \ge r_\text{a}),
+$$ {#eq-cutoff}
+
+which has $f_\text{c}(r_\text{a}) = f'_\text{c}(r_\text{a}) = 0$. The angular
+weight reflects the Gaussian at $0$ and $\pi$, so that mass that would fall
+outside $[0, \pi]$ is kept:
+
+$$
+\tilde{w}_b(\theta) = w_{[b\Delta_\theta,\,(b+1)\Delta_\theta)}(\theta)
++ w_{[-(b+1)\Delta_\theta,\,-b\Delta_\theta)}(\theta)
++ w_{[2\pi-(b+1)\Delta_\theta,\,2\pi-b\Delta_\theta)}(\theta) .
+$$ {#eq-reflection}
+
+**Layout.** The atomic feature vector of atom $i$ is indexed by the centre
+species, so atoms of different species never share feature components:
+
+$$
+\mathbf{a}_i = \bigl[\; \rho_i^{B}(b) \;\big|\; \eta_\text{a}\, \alpha_i^{BC}(b) \;\bigr]
+\ \text{in the block of species } A, \text{ zeros in the other blocks},
+$$
+
+with $B$ over `species`, $\{B \le C\}$ over unordered pairs of `species`, and
+bins in order. With $S$ species, $\texttt{dim} = S\,(S N_\text{r} +
+\tfrac{1}{2}S(S+1) N_\theta)$. $\eta_\text{a}$ weights the angular part of the
+atomic features; its default is an open question.
+
+The atomic fingerprint involves no volume and no atom count, so it depends
+only on the atoms within the cutoff: it is defined for molecules, unchanged by
+adding vacuum, and the same for an atom in a cell and in a supercell.
+
+## Global fingerprint
+
+For a structure of $N$ atoms in a cell of volume $V$, agox's fingerprint is,
+for unordered species pairs $A \le B$ and triplets $(A; B \le C)$,
+
+$$
+F^{AB}(b) = \frac{V}{N^2}\Bigl[\sum_{i \in A} \rho_i^{B}(b)
++ [A \ne B] \sum_{i \in B} \rho_i^{A}(b)\Bigr],
+\qquad
+G^{A;BC}(b) = \frac{\eta V}{N^3} \sum_{i \in A} \alpha_i^{BC}(b) .
+$$ {#eq-global}
+
+The global feature vector is all $F^{AB}$ blocks, then all $G^{A;BC}$ blocks,
+in species order. With the sum over all atoms, $\mathbf{s} = \sum_i
+\mathbf{a}_i$, @eq-global is a fixed linear map of $\mathbf{s}$ scaled by
+$V/N^2$ (radial) and $\eta V / (\eta_\text{a} N^3)$ (angular). That identity is
+the definition gpmlip implements, and it is tested.
+
+This matches agox's Cython loops term by term: the radial loop runs over all
+ordered pairs $(i, j)$ including images, bins by the sorted species pair, and
+normalizes by $4\pi r^2 \Delta N^2 / V$ and the truncated Gaussian mass. The
+angular loop runs over centres $i$ and unordered neighbour pairs, weights by
+$f_\text{c} f_\text{c}$, normalizes by $N^3/V$ and multiplies by $\eta$ at the
+end.
+
+The global fingerprint needs a volume, so it is defined only for a
+non-singular cell. agox treats a cluster in the box of its template; in
+gpmlip the box must be part of the structure. Asking for the global
+fingerprint of a structure with a singular cell is an error.
+
+**Size dependence.** Under a supercell $n$ times larger, $V$, $N$ and the
+pair sums grow by $n$, so $F$ is unchanged: the radial part is intensive. The
+angular sums also grow by $n$, but $V/N^3$ falls by $n^2$, so $G$ falls by
+$n$. agox compares structures of one fixed size, where this does not matter.
+For datasets with cells of different sizes it does; see the open questions.
+
+## Deviations from agox
+
+1. **Feature layout.** agox drops pair and triplet types that cannot occur in
+   the template, for example $AA$ when there is a single $A$ atom in a
+   cluster, so its feature length depends on the composition. gpmlip keeps
+   every type from `species`; the dropped blocks are identically zero.
+   Comparisons map blocks by species.
+2. **Volume and images per structure.** agox's Cython module takes the volume
+   and the list of neighbouring cells from the template once, at
+   construction. gpmlip uses each structure's own cell and the edges of
+   milestone 0, so structures with different cells, and strained cells for
+   stress, are handled correctly.
+3. **Reflection at $\theta = 0$ (suspected agox bug).** agox maps the bin
+   below 0, `newbin = -1`, to `abs(newbin) = 1` instead of to bin 0, and
+   bin $-2$ to 2 instead of 1. At $\pi$ it maps bin $N_\theta$ to
+   $2N_\theta - N_\theta - 1 = N_\theta - 1$, which is correct. So mass from
+   angles within $n_\sigma\sigma_\theta$ of 0 lands one bin too high. gpmlip
+   reflects correctly (@eq-reflection). To be confirmed by running agox.
+4. **Neighbouring cells (suspected agox bug).** agox counts neighbouring
+   cells from `np.linalg.norm(cell, axis=0)`, the norms of the cell's
+   *columns*, while ASE cells store lattice vectors as rows, and from vector
+   lengths rather than the distances between lattice planes. In a strongly
+   skewed cell this may miss pairs. gpmlip's edges are complete
+   (milestone 0). To be confirmed by running agox.
+5. **The JAX variant is not the reference.** agox's JAX fingerprint differs
+   from the Cython one: an extra factor $\sigma\sqrt{2\pi}$, Gaussians that are
+   not truncated, no pairs beyond $r_\text{r}$, and no reflection at 0 and
+   $\pi$.
+
+## Smoothness and derivatives
+
+Forces in milestones 2–4 are derivatives of the features, so their
+smoothness matters.
+
+- **Across the cutoffs.** A pair enters the radial features at
+  $r = r_\text{r} + n_\sigma\sigma_\text{r}$ with zero weight, and a triplet
+  enters the angular features with $f_\text{c} = f'_\text{c} = 0$. The
+  features are continuous everywhere.
+- **Truncation kinks.** The truncated Gaussian has a kink at
+  $\pm n_\sigma\sigma$: the derivative of a pair's contribution to a bin jumps
+  when the pair is exactly $n_\sigma\sigma$ from a bin edge. The jump is the
+  Gaussian density at $n_\sigma\sigma$, a fraction
+  $e^{-n_\sigma^2/2} = 3.4 \times 10^{-4}$ of the peak density. These
+  points are dense: every bin edge has two. Forces are therefore continuous
+  up to jumps of this relative size. This is agox's definition; whether to
+  keep it is an open question.
+- **Collinear triplets.** When $\theta_{ee'} = 0$ or $\pi$, which happens in
+  every centrosymmetric crystal, $d\theta/d\cos\theta = -1/\sin\theta$ is
+  infinite. The exact derivative of the contribution is finite and in fact
+  zero: by the reflection, $\tilde{w}_b$ is even about $0$ and $\pi$, so its
+  derivative there vanishes, and $\cos\theta$ is stationary at collinearity.
+  Naive autograd computes $0 \times \infty$ and returns NaN. The
+  implementation must evaluate the angular weights so that their derivative
+  at $|\cos\theta| = 1$ is zero rather than NaN, for example by clamping
+  $\cos\theta$ to $[-1 + \delta, 1 - \delta]$ with $\delta$ near machine
+  precision. The error this introduces is confined to angles within about
+  $\sqrt{2\delta}$ of collinearity.
+
+## What milestone 2 will use
+
+The atomic features $\mathbf{a}_i$ feed atomic and species units. The global
+fingerprint feeds global units; by @eq-global it is computed from the same
+atomic features, so a single featurizer serves all three aggregations.
+
+## Invariants and checks
+
+These are the acceptance criteria for milestone 1.
+
+1. **Against agox.** The global fingerprint equals agox's Cython
+   `Fingerprint` on stored reference data, after mapping blocks (deviation
+   1), for: a periodic crystal with two species, a cluster in a box, and a
+   slab. The structures have orthorhombic cells (deviation 4) and no triplet
+   angle within $n_\sigma\sigma_\theta$ of 0 (deviation 3). The reference data
+   is produced by a script in `reference/` that runs agox in an environment of
+   its own, and is stored with the script.
+2. **Global from atomic.** @eq-global holds: the global fingerprint equals
+   the linear map of $\sum_i \mathbf{a}_i$.
+3. **Normalization.** For a single pair at a distance more than
+   $n_\sigma\sigma_\text{r}$ inside both ends of the radial range,
+   $\sum_b \rho_i^B(b) = 1/(4\pi r^2 \Delta)$. For a single triplet,
+   $\sum_b \tilde{w}_b(\theta) = 1$ for every $\theta \in [0, \pi]$,
+   including angles near 0 and $\pi$ (the reflection keeps all mass).
+4. **Invariance.** Atomic features are invariant under translation and
+   rotation, follow a permutation of the atoms, and are unchanged by moving an
+   atom by a lattice vector and by repeating the cell. The global fingerprint
+   is invariant under translation, rotation and permutation. Under an $n$-fold
+   supercell its radial part is unchanged and its angular part falls by $n$.
+5. **Continuity.** Moving one atom so that a pair crosses
+   $r_\text{r} + n_\sigma\sigma_\text{r}$, or a triplet crosses $r_\text{a}$,
+   changes the features continuously: the change goes to zero with the step.
+6. **Derivatives.** The Jacobian of the atomic and global features with
+   respect to positions and strain, from autograd, equals central finite
+   differences. It is finite, and equals the finite differences, for exactly
+   collinear triplets: a perfect fcc crystal and a linear chain.
+7. **Interface.** `cutoff` is $\max(r_\text{r} + n_\sigma\sigma_\text{r},
+   r_\text{a})$; a graph with a shorter cutoff is rejected; a structure with a
+   species outside `species` is rejected; the global fingerprint of a
+   structure with a singular cell is rejected; $\gamma = 0$ is rejected.
+8. **Batching and precision.** Batched features equal those computed one graph
+   at a time, and are float64.
+
+### Tolerances
+
+- Against agox: $10^{-12}$ times the largest feature value. Both evaluate the
+  same formulas in float64; they differ in the `erf` implementation and in
+  summation order.
+- Global from atomic, normalization: $10^{-13}$ relative, rounding only.
+- Invariance: $10^{-12}$ relative to the largest feature value, from rounding
+  in the rotated positions.
+- Continuity: the change across a cutoff at steps $10^{-3}$, $10^{-5}$ and
+  $10^{-7}$ Å must fall at least linearly with the step.
+- Finite differences: step $10^{-5}$ Å, tolerance $10^{-6}$ times the largest
+  feature value divided by $\sigma_\text{r}$, the natural scale of a feature
+  derivative. Test structures are chosen so that no pair lies within
+  $10^{-4}$ Å of a truncation kink, where the one-sided derivatives differ. To
+  be confirmed in review.
+- Batching: exact on CPU, as in milestone 0.
+
+## Open questions
+
+1. **$\eta_\text{a}$**, the weight of the angular part in the atomic
+   features. The atomic features have no $V/N^2$ and $V/N^3$ factors, so
+   agox's $\eta = 20$ does not carry over. One choice is to make the radial and
+   angular parts contribute equally to the feature norm for a typical
+   environment.
+2. **Truncation kinks.** Keep agox's truncated Gaussians, with force jumps of
+   relative size $3.4 \times 10^{-4}$, or offer a smooth variant (untruncated
+   Gaussians with a smooth radial cutoff function) for force training. The
+   smooth variant would no longer reproduce agox.
+3. **Size dependence of the global angular part.** Keep agox's
+   $\eta V/N^3$, which makes $G$ fall as $1/n$ in an $n$-fold supercell, or
+   normalize the angular sum by $\eta / N$, the mean over atoms, which is
+   intensive. The second breaks agreement with agox. It matters only for
+   datasets whose cells differ in size.
+4. **Running agox for reference data.** Criterion 1 needs agox installed in
+   an environment separate from gpmlip's, to generate and store reference
+   values. This also settles deviations 3 and 4.
