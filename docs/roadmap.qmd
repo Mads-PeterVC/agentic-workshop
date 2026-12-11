@@ -35,8 +35,9 @@ energy match ASE's calculator.
 
 ### 1. Descriptors
 
-Valle–Oganov fingerprint, global and an atomic variant, in torch. Featurizer
-interface: batch → atomic features `(n_atoms, d)`.
+Valle–Oganov fingerprint, global and an atomic variant, in torch, for
+datasets with few species. Featurizer interface: batch → atomic features
+`(n_atoms, d)`.
 
 *Validation:* values match agox's fingerprint; autograd gradients match finite
 differences; invariant under translation, rotation and permutation.
@@ -64,7 +65,8 @@ Energy and force observations against inducing atomic environments; only
 first derivatives are needed. Streamed accumulation of `Φᵀ Σ⁻¹ Φ`,
 `Φᵀ Σ⁻¹ y` and `yᵀ Σ⁻¹ y` over minibatches; the marginal likelihood from these
 in O(n m²) time and O(m²) memory; inducing-point selection (random, CUR);
-projected-process variance. MPtrj loading and featurizing.
+projected-process variance. MPtrj loading; Valle–Oganov features only on
+subsets with few elements, since they do not scale to MPtrj's 89.
 
 *Validation:* equals the exact GP when the inducing points are all training
 environments; streamed and dense marginal likelihoods agree; first MPtrj
