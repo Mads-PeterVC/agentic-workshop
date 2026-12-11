@@ -35,8 +35,21 @@ pytorch = ">=2.11"
 [tool.pixi.pypi-dependencies]
 gpmlip = { path = ".", editable = true }
 
+# agox, only to generate the reference data in reference/ (milestone 1). It is
+# kept out of gpmlip's environment and pinned to the commit the theory post read.
+[tool.pixi.feature.agox.dependencies]
+python = "3.12.*"
+
+[tool.pixi.feature.agox.pypi-dependencies]
+agox = { git = "https://gitlab.com/agox/agox.git", rev = "49582a693ff3e2fb0204c5a790343a3288d22a54" }
+
+[tool.pixi.feature.agox.tasks.agox-reference]
+cmd = "python reference/make_agox_fingerprints.py"
+description = "Regenerate reference/agox_fingerprints.npz with agox"
+
 [tool.pixi.environments]
 default = { features = ["dev"] }
+agox = { features = ["agox"], no-default-feature = true }
 
 [tool.pixi.tasks.test]
 cmd = "pytest"
@@ -99,9 +112,9 @@ select = ["E", "F", "I", "B", "UP", "NPY"]
 [tool.mypy]
 files = ["src", "tests"]
 strict = true
-# ASE is only partly annotated; allow calls into it without weakening the
-# check for gpmlip's own functions.
-untyped_calls_exclude = ["ase"]
+# ASE and torch.autograd.functional are only partly annotated; allow calls
+# into them without weakening the check for gpmlip's own functions.
+untyped_calls_exclude = ["ase", "torch.autograd.functional"]
 
 [[tool.mypy.overrides]]
 # matscipy and torch-geometric ship no type information (no py.typed marker).
