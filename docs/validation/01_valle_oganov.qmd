@@ -1,0 +1,396 @@
+---
+title: "Milestone 1: Valle–Oganov fingerprint validation"
+description: "Agreement with agox and agox's two bugs, the size of the truncation kinks, finite-difference convergence, and the cost of the fingerprint."
+date: 2026-12-11
+---
+
+```{python}
+#| echo: false
+#| warning: false
+import math
+import time
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+from ase import Atoms
+from ase.build import bulk
+from ase.neighborlist import neighbor_list
+from IPython.display import Markdown
+from torch_geometric.data import Batch
+
+from gpmlip import StructureGraph, ValleOganov
+
+REFERENCE = Path("../../reference/agox_fingerprints.npz")
+data = dict(np.load(REFERENCE))
+agox_version = str(data["agox_version"])
+parameters = {str(k): float(v) for k, v in zip(data["parameter_names"], data["parameters"])}
+
+
+def batch_of(atoms, cutoff):
+    return Batch.from_data_list([StructureGraph.from_atoms(atoms, cutoff)])
+
+
+def atomic(fz, atoms):
+    b = batch_of(atoms, fz.cutoff)
+    return fz(b, b.pos, b.cell).detach()
+
+
+def global_(fz, atoms):
+    b = batch_of(atoms, fz.cutoff)
+    return fz.global_features(b, b.pos, b.cell).detach()[0].numpy()
+
+
+def reference_atoms(name):
+    return Atoms(
+        numbers=data[f"{name}/numbers"],
+        positions=data[f"{name}/positions"],
+        cell=data[f"{name}/cell"],
+        pbc=data[f"{name}/pbc"],
+    )
+
+
+def compared(name):
+    """gpmlip's and agox's global features in agox's block order, and the
+    number of radial components."""
+    atoms = reference_atoms(name)
+    fz = ValleOganov(sorted(set(atoms.numbers.tolist())))
+    ours = global_(fz, atoms)
+    radial = [ours[fz.global_radial_slices[tuple(map(int, k))]] for k in data[f"{name}/radial_keys"]]
+    angular = [ours[fz.global_angular_slices[tuple(map(int, k))]] for k in data[f"{name}/angular_keys"]]
+    n_radial = sum(len(r) for r in radial)
+    return np.concatenate(radial + angular), data[f"{name}/features"], n_radial
+
+
+def table(header, rows):
+    lines = ["| " + " | ".join(str(h) for h in header) + " |", "|" + "---|" * len(header)]
+    lines += ["| " + " | ".join(str(c) for c in row) + " |" for row in rows]
+    return Markdown("\n".join(lines))
+```
+
+This document checks the Valle–Oganov fingerprint of
+[milestone 1](../theory/01_valle_oganov.qmd). The reference is agox's Cython
+`Fingerprint`, run once by `reference/make_agox_fingerprints.py` in the
+`agox` pixi environment (agox `{python} agox_version`); its outputs are stored
+in `reference/agox_fingerprints.npz`, because agox is not installed where the
+documents render. The acceptance tests check agreement on three structures.
+This document adds agox's two bugs, measured on agox itself, the size of the
+truncation kinks, the convergence behind the finite-difference tolerance, and
+the cost of the fingerprint.
+
+## Agreement with agox
+
+The three structures of acceptance criterion 1 avoid both agox bugs:
+orthorhombic cells, and no triplet angle within $n_\sigma\sigma_\theta$ of 0.
+
+```{python}
+#| echo: false
+rows, worst = [], 0.0
+for name in data["names"]:
+    ours, ref, n_radial = compared(str(name))
+    scale = np.abs(ref).max()
+    radial = np.abs(ours[:n_radial] - ref[:n_radial]).max() / scale
+    angular = np.abs(ours[n_radial:] - ref[n_radial:]).max() / scale
+    worst = max(worst, radial, angular)
+    atoms = reference_atoms(str(name))
+    rows.append([str(name), len(atoms), ref.size, f"{radial:.1e}", f"{angular:.1e}"])
+assert worst < 1e-12
+table(["Structure", "Atoms", "Features", "Radial difference", "Angular difference"], rows)
+```
+
+Differences are the largest absolute difference relative to the largest
+feature value. The worst is `{python} f"{worst:.1e}"`, rounding: the
+construction of the global fingerprint from atomic features ([theory post](../theory/01_valle_oganov.qmd#global-fingerprint)) reproduces agox's loops.
+
+## agox's two bugs
+
+### Reflection at θ = 0
+
+Three atoms on a straight line have triplets at exactly $\theta = 0$ and
+$\theta = \pi$. The share of the mass near 0 that lands in each of the first
+bins:
+
+```{python}
+#| echo: false
+ours, ref, n_radial = compared("line")
+near_zero = slice(n_radial, n_radial + 15)  # the triplets at π fill the last bins
+ours_share = ours[near_zero] / ours[near_zero].sum()
+agox_share = ref[near_zero] / ref[near_zero].sum()
+line_radial = np.abs(ours[:n_radial] - ref[:n_radial]).max() / np.abs(ref).max()
+predicted = np.array([0.20, 0.35, 0.24, 0.13, 0.05])  # the review, from its transcription
+assert np.allclose(agox_share[:5], predicted, atol=0.005)
+assert line_radial < 1e-12
+assert ours_share[0] > ours_share[1] > ours_share[2]
+table(
+    ["Bin", *range(5)],
+    [
+        ["gpmlip", *(f"{x:.3f}" for x in ours_share[:5])],
+        ["agox", *(f"{x:.3f}" for x in agox_share[:5])],
+    ],
+)
+```
+
+gpmlip's weights fall away from $\theta = 0$, as a Gaussian reflected at 0
+must. agox puts only `{python} f"{agox_share[0]:.2f}"` in bin 0 and more in
+bin 1: its reflected mass lands one bin too high. These are the numbers the
+review predicted from its transcription of agox's code, so the transcription
+was right. The radial parts agree to `{python} f"{line_radial:.0e}"`.
+
+The bug matters only for triplets within $n_\sigma\sigma_\theta = 0.8$ rad of
+0. Dense crystals have some:
+
+```{python}
+#| echo: false
+ours, ref, n_radial = compared("fcc_cubic")
+fcc_angular = np.abs(ours[n_radial:] - ref[n_radial:]).max() / np.abs(ref).max()
+fcc_radial = np.abs(ours[:n_radial] - ref[:n_radial]).max() / np.abs(ref).max()
+assert fcc_radial < 1e-12
+assert 1e-8 < fcc_angular < 1e-3
+```
+
+In cubic fcc copper the smallest triplet angle is $\pi/4 = 0.785$ rad, just
+inside 0.8 rad, so only the far tail of those Gaussians is reflected. The
+angular parts differ by `{python} f"{fcc_angular:.1e}"` relative, small, but
+far above rounding. That is why criterion 1 asserts the
+minimum angle of its structures.
+
+### Neighbouring cells in a skewed cell
+
+The one-atom fcc cell and the same crystal described by a skewed cell, its
+second vector replaced by $\mathbf{a}_2 + 3\mathbf{a}_1$:
+
+```{python}
+#| echo: false
+ours_p, ref_p, n_radial = compared("fcc_primitive")
+ours_s, ref_s, _ = compared("fcc_skewed")
+scale = np.abs(ref_p).max()
+gpmlip_cells = np.abs(ours_p - ours_s).max() / scale
+agox_cells = np.abs(ref_p[:n_radial] - ref_s[:n_radial]).max() / scale
+agox_primitive = np.abs(ref_p[:n_radial] - ours_p[:n_radial]).max() / scale
+lost = 1 - ref_s[:n_radial].sum() / ref_p[:n_radial].sum()
+assert gpmlip_cells < 1e-12
+assert agox_primitive < 1e-12
+assert lost > 0.1
+table(
+    ["Comparison (radial part)", "Difference"],
+    [
+        ["gpmlip, skewed vs primitive cell", f"{gpmlip_cells:.0e}"],
+        ["agox vs gpmlip, primitive cell", f"{agox_primitive:.0e}"],
+        ["agox, skewed vs primitive cell", f"{agox_cells:.1e}"],
+    ],
+)
+```
+
+gpmlip gives the same fingerprint for both descriptions of the crystal, and
+agox agrees with it for the primitive cell. In the skewed cell agox searches
+too few neighbouring cells and loses `{python} f"{100 * lost:.0f}"` % of the
+radial mass.
+
+## Truncation kinks
+
+The Gaussians are truncated at $\pm n_\sigma\sigma$, so the derivative of a
+bin's weight jumps when a pair is exactly $n_\sigma\sigma$ from one of the
+bin's edges. From the smearing formula of the theory post, the jump in $\partial\rho(b)/\partial r$ is
+
+$$
+\frac{e^{-n_\sigma^2/2}}{\sigma\sqrt{2\pi}\,\operatorname{erf}(n_\sigma/\sqrt2)\;4\pi r^2\Delta}.
+$$
+
+A dimer at $r = 3.0$ Å is $n_\sigma\sigma_\text{r}$ from the upper edge of
+one bin: bin 10, $[2.0, 2.2)$ Å, for $n_\sigma = 4$, and bin 6 for
+$n_\sigma = 8$. The jump in that bin's derivative, from autograd on either
+side of 3.0 Å:
+
+```{python}
+#| echo: false
+def bin_derivative(r, n_sigma, b=10):
+    fz = ValleOganov([29], n_sigma=n_sigma)
+    atoms = Atoms("Cu2", positions=[[5, 5, 5], [5 + r, 5, 5]], cell=[20] * 3)
+    batch = batch_of(atoms, fz.cutoff)
+    pos = batch.pos.clone().requires_grad_(True)
+    value = fz(batch, pos, batch.cell)[0, b]
+    (grad,) = torch.autograd.grad(value, pos)
+    return float(grad[1, 0])
+
+
+def kink(n_sigma, r=3.0, sigma=0.2, width=0.2, eps=1e-6):
+    """Jump of the derivative of the bin whose upper edge is n_σσ below r.
+
+    The change of a smooth derivative across ±ε is proportional to ε; the
+    jump is not. Measuring at ε and ε/10 separates the two.
+    """
+    b = round((r - n_sigma * sigma) / width) - 1
+
+    def change(e):
+        return abs(bin_derivative(r + e, n_sigma, b) - bin_derivative(r - e, n_sigma, b))
+
+    jump = abs(10 * change(eps / 10) - change(eps)) / 9
+    predicted = math.exp(-(n_sigma**2) / 2) / (
+        sigma * math.sqrt(2 * math.pi) * math.erf(n_sigma / math.sqrt(2)) * 4 * math.pi * r**2 * width
+    )
+    return jump, predicted
+
+
+jump4, predicted4 = kink(4.0)
+peak = 1 / (0.2 * math.sqrt(2 * math.pi) * 4 * math.pi * 3.0**2 * 0.2)
+jump8, predicted8 = kink(8.0)
+assert abs(jump4 / predicted4 - 1) < 1e-3
+assert jump8 < 1e-12 * peak
+table(
+    ["$n_\\sigma$", "Measured jump (Å⁻⁴)", "Predicted (Å⁻⁴)", "Relative to the peak slope"],
+    [
+        ["4", f"{jump4:.4e}", f"{predicted4:.4e}", f"{jump4 / peak:.1e}"],
+        ["8", f"{jump8:.1e}", f"{predicted8:.1e}", f"{jump8 / peak:.0e}"],
+    ],
+)
+```
+
+At the default $n_\sigma = 4$ the jump is the predicted
+`{python} f"{jump4 / peak:.1e}"` of the Gaussian's peak slope. These jumps are
+what the finite-difference tests must keep away from. At $n_\sigma = 8$ the
+jump is below rounding.
+
+## Finite differences
+
+The acceptance tests compare the autograd Jacobian with central differences
+at a step of $10^{-5}$, with a tolerance of $10^{-6}$ times the largest
+feature value divided by $\sigma_\text{r}$. The error against the step, for
+the atomic features of rattled CsCl-type crystals with respect to positions,
+and of cubic fcc copper ($a = 3.61$ Å, exactly collinear triplets, at least
+0.01 Å from every kink) with respect to strain:
+
+```{python}
+#| echo: false
+def cscl_rattled():
+    atoms = Atoms(numbers=[29, 79], positions=[[0, 0, 0], [1.535] * 3], cell=[3.07] * 3, pbc=True)
+    atoms = atoms.repeat((2, 1, 1))
+    atoms.rattle(stdev=0.01, seed=4)
+    atoms.wrap()
+    return atoms
+
+
+def fd_errors(atoms, n_sigma, wrt, steps):
+    fz = ValleOganov(sorted(set(atoms.numbers.tolist())), n_sigma=n_sigma)
+    batch = batch_of(atoms, fz.cutoff)
+    pos0, cell0 = batch.pos.clone(), batch.cell.clone()
+
+    def f(x):
+        if wrt == "positions":
+            return fz(batch, x, cell0)
+        deformation = torch.eye(3, dtype=x.dtype) + 0.5 * (x + x.T)
+        return fz(batch, pos0 @ deformation, (cell0[0] @ deformation).unsqueeze(0))
+
+    x0 = pos0 if wrt == "positions" else torch.zeros(3, 3, dtype=torch.float64)
+    auto = torch.autograd.functional.jacobian(f, x0)
+    tolerance = 1e-6 * float(f(x0).abs().max()) / 0.2
+    errors = []
+    for h in steps:
+        columns = []
+        for k in range(x0.numel()):
+            step = torch.zeros(x0.numel(), dtype=x0.dtype)
+            step[k] = h
+            step = step.reshape(x0.shape)
+            columns.append((f(x0 + step) - f(x0 - step)).detach() / (2 * h))
+        fd = torch.stack(columns, dim=-1).reshape(auto.shape)
+        errors.append(float((auto - fd).abs().max()))
+    assert torch.isfinite(auto).all()
+    return np.array(errors), tolerance
+
+
+steps = np.logspace(-2, -7, 11)
+cscl_errors, cscl_tol = fd_errors(cscl_rattled(), 4.0, "positions", steps)
+fcc = bulk("Cu", "fcc", a=3.61, cubic=True)
+fcc_errors, fcc_tol = fd_errors(fcc, 4.0, "strain", steps)
+at_test = int(np.argmin(np.abs(steps - 1e-5)))
+assert cscl_errors[at_test] < cscl_tol and fcc_errors[at_test] < fcc_tol
+margin = min(cscl_tol / cscl_errors[at_test], fcc_tol / fcc_errors[at_test])
+large = steps >= 1e-3
+slopes = [np.polyfit(np.log(steps[large]), np.log(e[large]), 1)[0] for e in (cscl_errors, fcc_errors)]
+assert all(abs(slope - 2) < 0.2 for slope in slopes)
+crossing = steps[np.argmax(fcc_errors / fcc_tol < 1)]  # largest step inside the tolerance
+assert crossing >= 5e-5
+
+fig, ax = plt.subplots(figsize=(6, 3.8))
+ax.loglog(steps, cscl_errors / cscl_tol, "o-", label="CsCl-type, positions")
+ax.loglog(steps, fcc_errors / fcc_tol, "s-", label="fcc $a$ = 3.61 Å, strain")
+ax.axhline(1, color="k", lw=0.8, ls="--", label="tolerance")
+ax.axvline(1e-5, color="0.6", lw=0.8, ls=":")
+ax.set_xlabel("Step $h$")
+ax.set_ylabel("Error / tolerance")
+ax.legend(frameon=False)
+fig.tight_layout()
+```
+
+At the test step the errors are at least a factor of `{python} f"{margin:.0f}"`
+inside the tolerance. Above the test step the error grows as $h^2$ (fitted
+slopes `{python} f"{slopes[0]:.2f}"` and `{python} f"{slopes[1]:.2f}"`), the
+truncation error of central differences; below about $10^{-6}$, rounding
+takes over. The
+strain derivatives of fcc are the tighter case: the largest step inside the
+tolerance is `{python} f"{crossing:.0e}"`, a factor of ten above the test
+step. The Jacobian of the fcc crystal is finite despite its exactly collinear
+triplets: the clamp of $\cos\theta$ works.
+
+## Cost
+
+Forward and backward pass of the atomic features of 256-atom crystals, on the
+CPU this document is rendered on:
+
+```{python}
+#| echo: false
+crystals = {
+    "Cu (fcc)": bulk("Cu", "fcc", a=3.61, cubic=True).repeat((4, 4, 4)),
+    "Si (diamond)": bulk("Si", "diamond", a=5.43, cubic=True).repeat((4, 4, 2)),
+    "NaCl (rocksalt)": bulk("NaCl", "rocksalt", a=5.64, cubic=True).repeat((4, 4, 2)),
+    "MgO (rocksalt)": bulk("MgO", "rocksalt", a=4.21, cubic=True).repeat((4, 4, 2)),
+}
+rows, per_atom = [], {}
+for name, atoms in crystals.items():
+    fz = ValleOganov(sorted(set(atoms.numbers.tolist())))
+    counts = np.bincount(neighbor_list("i", atoms, fz.r_angular), minlength=len(atoms))
+    triplets = float(np.mean(counts * (counts - 1) / 2))
+    batch = batch_of(atoms, fz.cutoff)
+    best = np.inf
+    for _ in range(3):
+        start = time.perf_counter()
+        pos = batch.pos.clone().requires_grad_(True)
+        fz(batch, pos, batch.cell).sum().backward()
+        best = min(best, time.perf_counter() - start)
+    per_atom[name] = best / len(atoms)
+    edges = batch.edge_index.shape[1] / len(atoms)
+    rows.append([name, len(atoms), f"{edges:.0f}", f"{triplets:.0f}", f"{1e3 * best / len(atoms):.2f}"])
+table(["Crystal", "Atoms", "Edges per atom", "Triplets per atom", "ms per atom"], rows)
+```
+
+The fingerprint costs at most `{python} f"{1e3 * max(per_atom.values()):.1f}"`
+ms per atom forward and backward, so featurizing $10^5$ atoms, thousands of
+structures of tens of atoms, takes about
+`{python} f"{1e5 * max(per_atom.values()):.0f}"` s.
+The cost follows the triplets per atom, which is why the theory post records
+them as the obstacle for milestone 4 if Valle–Oganov features were ever needed
+at scale.
+
+## Interpretation
+
+The milestone 1 fingerprint is agox's Cython `Fingerprint`, built from atomic
+features, with two of agox's bugs fixed:
+
+- Where agox has no bug, gpmlip agrees with it to rounding,
+  `{python} f"{worst:.0e}"` at worst.
+- The reflection bug at $\theta = 0$, run on agox itself, has exactly the
+  form the review derived by reading. It shifts mass by a bin for angles near
+  0, and changes the features of cubic fcc by `{python} f"{fcc_angular:.0e}"`. gpmlip's
+  weights are even about 0, as they must be.
+- agox's neighbour search in skewed cells loses
+  `{python} f"{100 * lost:.0f}"` % of the radial mass in one example. gpmlip
+  is independent of how the cell is described.
+- The truncation kinks have the predicted size, a fraction
+  `{python} f"{jump4 / peak:.0e}"` of the peak slope at the default
+  $n_\sigma = 4$, and vanish at $n_\sigma = 8$. They are far below DFT
+  force noise, but they set the finite-difference test structures.
+- Autograd derivatives agree with finite differences at least a factor of
+  `{python} f"{margin:.0f}"` inside the tolerance, including for exactly
+  collinear triplets.
+
+Nothing here corrects an expectation of the theory post.

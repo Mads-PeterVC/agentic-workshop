@@ -5,7 +5,7 @@ date: 2026-12-11
 ---
 
 ::: {.callout-note}
-## Status: reviewed and implemented
+## Status: reviewed, implemented and validated
 Written from agox's source code (commit 49582a6,
 `models/descriptors/fingerprint.py` and its Cython module, and the JAX
 variant), then reviewed. The review is in
@@ -13,7 +13,9 @@ variant), then reviewed. The review is in
 [end of this post](#decisions-from-review) and are applied to the text above
 them. The implementation is `gpmlip.featurizers`; the
 [notes from implementation](#notes-from-implementation) record what it added
-to this post. The validation document is still to come.
+to this post. The [validation document](../validation/01_valle_oganov.qmd)
+confirms the post and both agox bugs on agox itself, and corrects no
+expectation here.
 :::
 
 ## Scope

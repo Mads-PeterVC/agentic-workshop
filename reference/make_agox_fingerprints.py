@@ -22,6 +22,7 @@ from pathlib import Path
 import numpy as np
 from agox.models.descriptors import Fingerprint
 from ase import Atoms
+from ase.build import bulk
 from ase.neighborlist import neighbor_list
 
 OUTPUT = Path(__file__).parent / "agox_fingerprints.npz"
@@ -135,11 +136,59 @@ def block_keys(descriptor: Fingerprint) -> tuple[np.ndarray, np.ndarray]:
     )
 
 
-def main() -> None:
-    structures = {"cscl": safe(cscl), "cluster": safe(cluster), "slab": safe(slab)}
+def line() -> Atoms:
+    """Three atoms on a straight line: triplets at exactly θ = 0 and π."""
+    positions = [[5.0, 5.0, 5.0], [7.0, 5.0, 5.0], [7.5, 5.0, 5.0]]
+    return Atoms(numbers=[A] * 3, positions=positions, cell=[15.0] * 3, pbc=False)
+
+
+def fcc_cubic() -> Atoms:
+    """Dense fcc, a = 3.61 Å: 16 % of its triplets are within n_σσ_θ of 0."""
+    atoms: Atoms = bulk("Cu", "fcc", a=3.61, cubic=True)
+    return atoms
+
+
+def fcc_primitive(skew: int) -> Atoms:
+    """The one-atom fcc cell, its second vector replaced by a2 + skew·a1.
+
+    Every skew gives the same crystal; agox searches too few neighbouring
+    cells when the cell is skewed (deviation 4).
+    """
+    atoms: Atoms = bulk("Cu", "fcc", a=3.61)
+    cell = atoms.cell.array.copy()
+    cell[1] = cell[1] + skew * cell[0]
+    atoms.set_cell(cell)
+    return atoms
+
+
+def record(data: dict[str, np.ndarray], name: str, atoms: Atoms) -> None:
     arguments = {k: v for k, v in PARAMETERS.items() if k != "nsigma"}
+    descriptor = Fingerprint.from_atoms(atoms, **arguments)
+    assert descriptor.cython_module.nsigma == PARAMETERS["nsigma"]
+    radial_keys, angular_keys = block_keys(descriptor)
+    data[f"{name}/numbers"] = atoms.numbers
+    data[f"{name}/positions"] = atoms.positions
+    data[f"{name}/cell"] = atoms.cell.array
+    data[f"{name}/pbc"] = atoms.pbc
+    data[f"{name}/features"] = np.asarray(descriptor.cython_module.get_feature(atoms))
+    data[f"{name}/radial_keys"] = radial_keys
+    data[f"{name}/angular_keys"] = angular_keys
+    print(f"{name}: {len(atoms)} atoms, {data[f'{name}/features'].size} features")
+
+
+def main() -> None:
+    # Criterion 1: structures that avoid both agox bugs.
+    structures = {"cscl": safe(cscl), "cluster": safe(cluster), "slab": safe(slab)}
+    # The validation document: structures that show the bugs.
+    extra = {
+        "line": line(),
+        "fcc_cubic": fcc_cubic(),
+        "fcc_primitive": fcc_primitive(0),
+        "fcc_skewed": fcc_primitive(3),
+    }
     data: dict[str, np.ndarray] = {
         "names": np.array(list(structures)),
+        "extra_names": np.array(list(extra)),
         "parameter_names": np.array(list(PARAMETERS)),
         "parameters": np.array([float(v) for v in PARAMETERS.values()]),
         "agox_version": np.array(version("agox")),
@@ -147,19 +196,9 @@ def main() -> None:
     for name, atoms in structures.items():
         cell = atoms.cell.array
         assert np.allclose(cell, np.diag(np.diag(cell))), "orthorhombic cells only"
-        descriptor = Fingerprint.from_atoms(atoms, **arguments)
-        assert descriptor.cython_module.nsigma == PARAMETERS["nsigma"]
-        radial_keys, angular_keys = block_keys(descriptor)
-        data[f"{name}/numbers"] = atoms.numbers
-        data[f"{name}/positions"] = atoms.positions
-        data[f"{name}/cell"] = cell
-        data[f"{name}/pbc"] = atoms.pbc
-        data[f"{name}/features"] = np.asarray(
-            descriptor.cython_module.get_feature(atoms)
-        )
-        data[f"{name}/radial_keys"] = radial_keys
-        data[f"{name}/angular_keys"] = angular_keys
-        print(f"{name}: {len(atoms)} atoms, {data[f'{name}/features'].size} features")
+        record(data, name, atoms)
+    for name, atoms in extra.items():
+        record(data, name, atoms)
     np.savez(OUTPUT, **data)
     print(f"wrote {OUTPUT}, agox {version('agox')}")
 
