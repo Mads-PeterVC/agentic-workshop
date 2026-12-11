@@ -6030,7 +6030,7 @@ packages:
   size: 433687
   timestamp: 1786599629846
 - pypi: ./
-  name: mypackage
+  name: gpmlip
   requires_dist:
   - numpy
   requires_python: '>=3.12'

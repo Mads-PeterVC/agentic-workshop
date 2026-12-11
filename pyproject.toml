@@ -1,7 +1,7 @@
 [project]
-name = "mypackage"
+name = "gpmlip"
 version = "0.1.0"
-description = "One sentence on what the package does."
+description = "Machine-learning interatomic potentials with Gaussian processes, built on gpytorch."
 readme = "README.md"
 requires-python = ">= 3.12"
 dependencies = ["numpy"]
@@ -32,7 +32,7 @@ pyyaml = "*"
 matplotlib = "*"
 
 [tool.pixi.pypi-dependencies]
-mypackage = { path = ".", editable = true }
+gpmlip = { path = ".", editable = true }
 
 [tool.pixi.environments]
 default = { features = ["dev"] }

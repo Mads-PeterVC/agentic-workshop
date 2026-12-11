@@ -1,9 +1,15 @@
 ---
-title: "mypackage"
+title: "gpmlip"
 ---
 
-What the package is for, and the theory it implements: the working equations,
-the units, and the limits and invariants the code must satisfy.
+gpmlip fits machine-learning interatomic potentials with Gaussian processes,
+using gpytorch. It predicts energies and forces of atomic structures from
+reference data such as DFT calculations.
 
-This site is shared context for you and the agent. Write the spec here before
-the code exists, and add a validation document for each piece of physics.
+This page is the spec. Write here, before the code exists: the descriptor, the
+kernel, how energies and forces enter the GP (forces as derivative
+observations), the hyperparameter fitting, and the invariants the model must
+satisfy (translation, rotation and permutation invariance, and forces equal to
+minus the energy gradient).
+
+Add a validation document in `validation/` for each piece of physics.

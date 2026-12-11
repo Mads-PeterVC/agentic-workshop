@@ -1,0 +1,9 @@
+---
+title: "Validation"
+---
+
+One document per piece of physics. Each runs gpmlip on a known case and
+asserts agreement with a reference, so a wrong result fails the render and CI.
+Examples to add as the code grows: forces match finite differences of the
+energy, predictions are invariant under rotation, translation and permutation
+of atoms, and the GP recovers a known analytic potential.

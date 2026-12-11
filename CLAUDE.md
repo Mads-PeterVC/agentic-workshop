@@ -1,13 +1,15 @@
 # CLAUDE.md
 
 Read at the start of every session. Keep it short: only what should shape
-decisions in every session. Replace the parts in <angle brackets>, and add a
-line whenever the agent gets something wrong twice.
+decisions in every session. Add a line whenever the agent gets something wrong
+twice.
 
 ## Project
-<mypackage: one or two sentences on what it computes, and for what.>
+gpmlip: machine-learning interatomic potentials with Gaussian processes, built
+on gpytorch. It fits energies and forces of atomic structures from reference
+(e.g. DFT) data, and predicts them with uncertainties.
 Spec, theory and validation documents live in docs/ (Quarto).
-<Priorities, e.g. "Correctness first, then speed.">
+Correctness first, then speed.
 
 ## Done means
 - `pixi run check` passes (ruff, mypy, pytest)
@@ -15,8 +17,8 @@ Spec, theory and validation documents live in docs/ (Quarto).
 - New behaviour has a test; new physics has a validation document in docs/validation/
 
 ## Conventions
-- <Units, e.g. "Atomic units internally; convert only at input and output">
-- <Array layouts, e.g. "Positions have shape (n_atoms, 3)">
+- Units as in ASE: energies in eV, positions in Å, forces in eV/Å
+- Positions and forces have shape (n_atoms, 3)
 - Type-annotate all functions
 - One commit per logical change; the message says why
 - Add dependencies with `pixi add --pypi <package>` so they go in pyproject.toml
