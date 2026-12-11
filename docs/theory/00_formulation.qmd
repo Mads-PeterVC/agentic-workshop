@@ -7,14 +7,22 @@ date: 2026-12-11
 ::: {.callout-warning}
 ## Status: draft, not reviewed
 The formulation below was agreed while planning the [roadmap](../roadmap.qmd).
-The data model is not written yet. The post is reviewed before any code for
-milestone 0 is written.
+The data model is complete and awaits review. The post is reviewed before any
+code for milestone 0 is written.
 :::
 
 ## Scope
 
 Milestone 0 fixes the formulation that all later milestones implement, and the
-data model they run on. It contains no fitting.
+data model they run on: the graph of one structure, batches of graphs,
+conversion from ASE, and the one function through which positions and cell
+reach every model. It also adds a Lennard-Jones reference energy, used here to
+check the data path end to end and in milestone 3 as a known potential to
+learn.
+
+Out of scope: featurizers (milestone 1), anything that fits, dataset classes
+and loaders (milestone 4), stress as a training target, and the quail adapter
+(milestone 5), except that the data model must not block them.
 
 ## Units and conventions
 
@@ -44,13 +52,199 @@ All model variants are one pipeline with swappable parts.
 
 4. **Observations as linear functionals.** Energies are weighted sums of
    $\varepsilon$, and forces are $F = -\partial E / \partial \mathbf{r}$. Both
-   are linear in $\varepsilon$, so they are jointly Gaussian with it. Forces
-   are obtained by autograd, never by hand-written chain rules.
+   are linear## Data model
 
-5. **Inference.**
-   - exact: all observation covariances; force training needs second
-     derivatives of the kernel
-   - projected process: covariances with $m$ inducing unit features only;
+### The graph of one structure
+
+A structure is stored as a torch-geometric `Data` object, `StructureGraph`,
+with these fields:
+
+| Field | Shape | dtype | Meaning |
+|---|---|---|---|
+| `numbers` | `(n_atoms,)` | int64 | atomic numbers $Z_i$ |
+| `pos` | `(n_atoms, 3)` | float64 | Cartesian positions $\mathbf{r}_i$, Å |
+| `cell` | `(1, 3, 3)` | float64 | lattice vectors as **rows** of $C$, Å (as in ASE) |
+| `pbc` | `(1, 3)` | bool | periodicity along each lattice vector |
+| `edge_index` | `(2, n_edges)` | int64 | row 0: centre atom $i$; row 1: neighbour $j$ |
+| `shifts` | `(n_edges, 3)` | int64 | integer cell shift $\mathbf{S}_e$ of the neighbour image |
+| `energy` | `(1,)` | float64 | reference energy, eV (0 if missing) |
+| `forces` | `(n_atoms, 3)` | float64 | reference forces, eV/Å (0 if missing) |
+| `has_energy` | `(1,)` | bool | whether `energy` is a label |
+| `has_forces` | `(1,)` | bool | whether `forces` are labels |
+
+Graph-level fields carry a leading dimension of 1 so that batching stacks them
+into `(n_graphs, ...)`. Missing labels are explicit masks, not NaN, so a
+missing value can never propagate silently into a sum.
+
+The graph does not store a cutoff. The cutoff belongs to whatever uses the
+edges, usually a featurizer, and graphs are built with the cutoff their
+consumer asks for (`featurizer.cutoff`). Accepted cost: a graph built with too
+short a cutoff cannot be detected from the graph alone, so graphs are built
+through the consumer rather than separately from it.
+
+The container holds plain tensors only: it never sets `requires_grad`.
+Whether positions or the cell need gradients is decided by the code that
+differentiates (see below).
+
+### Edges
+
+Edge $e = (i, j, \mathbf{S}_e)$ connects centre atom $i$ to the image of atom
+$j$ shifted by $\mathbf{S}_e$ lattice vectors, and its displacement vector is
+
+$$
+\mathbf{d}_e = \mathbf{r}_j - \mathbf{r}_i + \mathbf{S}_e C .
+$$ {#eq-edge}
+
+An edge is included if $|\mathbf{d}_e| < r_\text{cut}$ and it is not an atom
+paired with itself in the same cell. Edges are directed and the list is
+symmetric: for every $(i, j, \mathbf{S})$ the list also holds
+$(j, i, -\mathbf{S})$. When a lattice vector is shorter than the cutoff, an
+atom has edges to its own periodic images ($i = j$, $\mathbf{S} \neq 0$).
+Along a non-periodic direction every shift component is zero.
+
+This is the convention of matscipy's and ASE's neighbour lists, and of quail
+(`pos[receiver] - pos[sender] + shift_vectors` with sender
+`edge_index[0]`). The only difference from quail is that gpmlip stores
+the integer shifts $\mathbf{S}_e$, not the Cartesian vectors
+$\mathbf{S}_e C$; the reason is stress, below.
+
+Edges are computed with matscipy, under `no_grad`, since they are integers.
+matscipy fails on a singular cell, which is the normal case for a molecule
+(ASE gives a molecule a zero cell). Along non-periodic directions matscipy does
+not use the cell vector for anything but its binning, so for the search only,
+the non-periodic cell vectors of a singular cell are replaced by vectors that
+complete the periodic ones to a non-singular cell. The stored `cell` is the
+original. A periodic direction with a zero cell vector is an error. Checked
+before writing this post: with this replacement, matscipy's edges equal ASE's
+for molecules, even with a box smaller than the molecule and atoms outside it.
+
+Two atoms closer than $10^{-8}$ Å (zero-length edge) make construction raise
+an error, because a distance has no derivative there.
+
+### Batches
+
+Graphs are combined with torch-geometric's `Batch.from_data_list`. It
+concatenates the atom- and edge-level fields, stacks the graph-level fields,
+offsets `edge_index` by the number of atoms before each graph, and adds
+
+- `batch`, shape `(n_atoms,)`: the index of the graph each atom belongs to,
+- `ptr`, shape `(n_graphs + 1,)`: where each graph's atoms start.
+
+`shifts` is not offset (it is not an index). The graph of an edge is
+`batch[edge_index[0]]`.
+
+### Positions and cell reach models in one place
+
+All geometry enters a model through one function,
+
+```
+edge_vectors(batch, pos, cell) -> (n_edges, 3)
+```
+
+which evaluates @eq-edge for every edge with $C$ the cell of the edge's graph.
+`pos` and `cell` are passed explicitly instead of read from the batch so that a
+model can substitute differentiable or strained copies. Featurizers compute
+distances, angles and everything else from these vectors and never from
+`batch.pos` directly.
+
+**Forces.** The model detaches `pos`, sets `requires_grad` and evaluates
+$\mathbf{F}_i = -\partial E / \partial \mathbf{r}_i$ by autograd.
+
+**Stress.** Stress is not a target in the roadmap, but the data model must
+allow it. Apply a symmetric strain $\varepsilon$ to each graph,
+$\mathbf{r}'_i = \mathbf{r}_i (I + \varepsilon)$ and $C' = C (I + \varepsilon)$.
+Because $\mathbf{S}_e$ is a constant integer vector,
+$\mathbf{d}'_e = \mathbf{d}_e (I + \varepsilon)$, and the stress follows by
+autograd as
+
+$$
+\sigma = \frac{1}{V} \left. \frac{\partial E}{\partial \varepsilon}
+\right|_{\varepsilon = 0}, \qquad V = |\det C|,
+$$ {#eq-stress}
+
+with ASE's sign convention. This works only because the shifts are stored as
+integers and multiplied by the cell inside `edge_vectors`. quail's precomputed
+Cartesian shift vectors would make $\partial \mathbf{d}_e / \partial C$ wrong;
+the quail adapter (milestone 5) builds them from `shifts` and `cell` in torch.
+
+### Conversion from and to ASE
+
+`StructureGraph.from_atoms(atoms, cutoff)` copies numbers, positions, cell and
+pbc, builds the edges, and takes the energy and forces from the attached
+calculator's results when present, setting the masks accordingly. It does not
+wrap positions into the cell: @eq-edge is correct for unwrapped positions,
+and wrapping would change the positions that forces refer to.
+`to_atoms()` is the inverse for numbers, positions, cell and pbc.
+
+### Scale
+
+Graphs are cheap to build and depend only on their own structure. At MPtrj
+scale, about 1.5M structures, the edges of all structures do not fit in memory
+at once, so milestone 4 builds graphs on demand in data-loader workers.
+Construction must therefore be a pure function of one structure with no global
+state.
+
+### Lennard-Jones reference energy
+
+`lennard_jones(batch, pos, cell, sigma, epsilon, r_cut)` sums
+
+$$
+E = \frac{1}{2} \sum_{e} \left[ u(|\mathbf{d}_e|) - u(r_\text{cut}) \right],
+\qquad u(r) = 4\epsilon \left[ \left(\frac{\sigma}{r}\right)^{12} -
+\left(\frac{\sigma}{r}\right)^{6} \right],
+$$ {#eq-lj}
+
+over the edges of each graph. The factor $\tfrac{1}{2}$ is there because every
+pair appears as two directed edges, and the shift by $u(r_\text{cut})$ matches
+ASE's `LennardJones` calculator with `smooth=False`. It goes through
+`edge_vectors` like any model, so comparing it with ASE checks edges, batching,
+forces and stress at once.
+
+## Invariants and checks
+
+These are the acceptance criteria for milestone 0.
+
+1. **Neighbour list.** The set of $(i, j, \mathbf{S})$ equals that of
+   `ase.neighborlist.neighbor_list` for: molecules with a zero cell; bulk with
+   cell vectors shorter than the cutoff (self-images); mixed periodicity; a
+   triclinic cell; and, by hypothesis, random positions in random cells.
+2. **Edge structure.** The list is symmetric, $(i, j, \mathbf{S}) \to
+   (j, i, -\mathbf{S})$; shift components are zero along non-periodic
+   directions; every $|\mathbf{d}_e| < r_\text{cut}$.
+3. **Errors.** Coincident atoms, and a periodic direction with a zero cell
+   vector, raise errors at construction.
+4. **Batching.** The edge vectors of a batch equal those of its graphs
+   computed one by one, and each edge's two atoms belong to the same graph.
+5. **Round trip.** `to_atoms(from_atoms(atoms))` reproduces numbers,
+   positions, cell and pbc exactly, and labels are read when present and
+   masked when not.
+6. **Precision.** Every float tensor in a graph and a batch is float64.
+7. **Lennard-Jones against ASE.** Energy, forces and stress from
+   @eq-lj equal those of ASE's `LennardJones` calculator, for a molecule, a
+   periodic crystal with self-images and a slab, both one graph at a time and
+   batched.
+8. **Finite differences.** Forces equal central finite differences of the
+   energy with respect to positions, and stress equals central finite
+   differences with respect to strain.
+9. **Geometric invariance.** Edge lengths are unchanged by a rigid translation
+   or rotation of all positions (with the cell), and by moving an atom by a
+   lattice vector along a periodic direction and rebuilding the edges.
+
+### Tolerances
+
+- Neighbour lists, edge structure, round trip: exact (integers and copied
+  floats).
+- Batched against single-graph edge vectors: exact; the arithmetic per edge is
+  the same.
+- Lennard-Jones against ASE: relative $10^{-12}$; both are float64 and differ
+  only in summation order.
+- Finite differences: step $h = 10^{-4}$ Å (or $10^{-4}$ in strain) and
+  absolute tolerance $10^{-6}$ eV/Å (eV/Å³ for stress). The truncation error
+  is about $h^2 |E'''| / 6$; the test structures keep all distances above
+  $0.9\,\sigma$ so that $|E'''|$ stays moderate. To be confirmed in review.
+- Geometric invariance: $10^{-12}$ Å, rounding in the rotation.
+
+ inducing unit features only;
      force training needs first derivatives, and the cost is linear in the
      number of observations
    - variational (SVGP): minibatched, for the largest datasets
@@ -72,3 +266,11 @@ To be written with the data model.
 - prior mean (constant, per-species reference energies); settled at
   milestone 2
 - how to draw MPtrj subsets for the learning curves; settled at milestone 4
+- field names: `numbers` (ASE) is chosen over `x` (torch-geometric and quail)
+  for atomic numbers; the quail adapter translates. No strong preference
+  either way.
+- the cutoff is owned by its consumer, not stored on the graph (see
+  [the graph of one structure](#the-graph-of-one-structure)); how a consumer
+  guarantees its graphs were built with its cutoff is open
+- labels per structure (`has_forces`) or per atom; agox filtered force data per
+  structure, which suggests per structure is enough

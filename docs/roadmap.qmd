@@ -30,7 +30,8 @@ The formulation in [the theory post](theory/00_formulation.qmd) with notation,
 the graph and batch container, and conversion from ASE `Atoms`.
 
 *Validation:* edges and shift vectors match `ase.neighborlist` on periodic and
-non-periodic structures.
+non-periodic structures; energy, forces and stress of a Lennard-Jones reference
+energy match ASE's calculator.
 
 ### 1. Descriptors
 
