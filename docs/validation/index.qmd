@@ -1,9 +1,16 @@
 ---
 title: "Validation"
+listing:
+  contents: "*.qmd"
+  sort: "date"
+  type: table
+  fields: [date, title, description]
 ---
 
-One document per piece of physics. Each runs gpmlip on a known case and
-asserts agreement with a reference, so a wrong result fails the render and CI.
-Examples to add as the code grows: forces match finite differences of the
-energy, predictions are invariant under rotation, translation and permutation
-of atoms, and the GP recovers a known analytic potential.
+One validation document per milestone. Each compares gpmlip against
+references, in order of the validation ladder: analytic limits and exactly
+solvable cases, established implementations (scikit-learn, agox) on the same
+data, then learning curves on benchmark datasets. Each document states its
+tolerances and interprets whether deviations are sensible. Every number is
+computed from gpmlip when the site is built, so a document that no longer
+agrees with the code fails the build.

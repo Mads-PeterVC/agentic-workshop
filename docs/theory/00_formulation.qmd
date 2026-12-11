@@ -1,0 +1,74 @@
+---
+title: "Milestone 0: formulation and data model"
+description: "The pipeline every gpmlip model shares, and the graph and batch container it runs on."
+date: 2026-12-11
+---
+
+::: {.callout-warning}
+## Status: draft, not reviewed
+The formulation below was agreed while planning the [roadmap](../roadmap.qmd).
+The data model is not written yet. The post is reviewed before any code for
+milestone 0 is written.
+:::
+
+## Scope
+
+Milestone 0 fixes the formulation that all later milestones implement, and the
+data model they run on. It contains no fitting.
+
+## Units and conventions
+
+Energies in eV, positions in Å, forces in eV/Å. Positions and forces have shape
+`(n_atoms, 3)`. Tensors are float64 unless stated otherwise.
+
+## Formulation
+
+All model variants are one pipeline with swappable parts.
+
+1. **Featurizer.** A structure with positions $\mathbf{r}$ gives atomic features
+   $x_i(\mathbf{r})$, an array of shape `(n_atoms, d)`, differentiable with
+   respect to positions. Examples: the Valle–Oganov fingerprint, its atomic
+   variant, or embeddings from a quail GNN.
+
+2. **Aggregation.** Atoms are grouped into units $u$, each with aggregated
+   features $\bar{x}_u$ and a weight $w_u$:
+   - global: one unit per structure, $w_u = 1$
+   - species: one unit per species, $w_u$ = number of atoms of that species
+   - atomic: one unit per atom, $w_u = 1$
+
+3. **Latent GP.** A GP $\varepsilon \sim \mathcal{GP}(0, k)$ over unit
+   features, so the energy of a structure is
+   $$
+   E = \sum_u w_u\, \varepsilon(\bar{x}_u).
+   $$
+
+4. **Observations as linear functionals.** Energies are weighted sums of
+   $\varepsilon$, and forces are $F = -\partial E / \partial \mathbf{r}$. Both
+   are linear in $\varepsilon$, so they are jointly Gaussian with it. Forces
+   are obtained by autograd, never by hand-written chain rules.
+
+5. **Inference.**
+   - exact: all observation covariances; force training needs second
+     derivatives of the kernel
+   - projected process: covariances with $m$ inducing unit features only;
+     force training needs first derivatives, and the cost is linear in the
+     number of observations
+   - variational (SVGP): minibatched, for the largest datasets
+
+## Data model
+
+To be written: the fields of the graph and batch container (quail-compatible,
+built with matscipy), conversion from ASE `Atoms`, and how displacements are
+formed in torch so that autograd gives forces and stress.
+
+## Invariants and checks
+
+To be written with the data model.
+
+## Open questions
+
+- noise model for energies (per structure or scaled with atom count, as in
+  agox); settled at milestone 2
+- prior mean (constant, per-species reference energies); settled at
+  milestone 2
+- how to draw MPtrj subsets for the learning curves; settled at milestone 4

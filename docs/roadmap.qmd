@@ -7,8 +7,9 @@ training structures and can use graph neural network (GNN) embeddings as
 features. The milestones climb a ladder of inference methods, exact → projected
 process → variational, so each rung can be checked against the one below it.
 
-Each milestone is done when its code is tested and it has a validation document
-in `validation/`.
+Each milestone follows the [workflow on the front page](index.qmd): a reviewed
+theory post in [Theory](theory/index.qmd), failing acceptance tests, the
+implementation, and a document in [Validation](validation/index.qmd).
 
 ## Decisions
 
@@ -25,8 +26,8 @@ in `validation/`.
 
 ### 0. Spec and data model
 
-The formulation in [the spec](index.qmd) with notation, the graph and batch
-container, and conversion from ASE `Atoms`.
+The formulation in [the theory post](theory/00_formulation.qmd) with notation,
+the graph and batch container, and conversion from ASE `Atoms`.
 
 *Validation:* edges and shift vectors match `ase.neighborlist` on periodic and
 non-periodic structures.

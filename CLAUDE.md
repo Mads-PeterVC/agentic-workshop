@@ -14,7 +14,24 @@ Correctness first, then speed.
 ## Done means
 - `pixi run check` passes (ruff, mypy, pytest)
 - `pixi run docs` renders without errors
-- New behaviour has a test; new physics has a validation document in docs/validation/
+- New behaviour has a test; a milestone has a validation document in docs/validation/
+
+## Milestone workflow
+Plan in docs/roadmap.qmd. Each milestone, in order, none skipped:
+1. Theory post `docs/theory/NN_slug.qmd`: status callout, scope (and what is
+   out of scope), theory, invariants and checks, tolerances, open questions.
+2. Review before any code; keep it in `docs/theory/reviews/review_NN_slug.md`
+   and record the outcome as "Decisions from review" in the post.
+3. Acceptance criteria from the post become failing tests.
+4. Implement until they pass. Never change an acceptance test to fit the code;
+   if one looks wrong, stop and raise it.
+5. Validation document `docs/validation/NN_slug.qmd`, ending in an
+   interpretation.
+
+## Documents
+- Theory and validation documents call gpmlip; they never reimplement it.
+- Never hardcode numbers in documents: compute them at render time, and
+  `assert` the ones an interpretation relies on so a regression fails the build.
 
 ## Conventions
 - Units as in ASE: energies in eV, positions in Å, forces in eV/Å

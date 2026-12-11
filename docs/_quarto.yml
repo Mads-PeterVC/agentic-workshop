@@ -1,19 +1,27 @@
 project:
   type: website
 
+execute:
+  # Documents compute their results from gpmlip at render time. Never freeze:
+  # a document that no longer runs against the current code is a failing test.
+  freeze: false
+  error: false
+
 website:
   title: "gpmlip"
-  sidebar:
-    contents:
-      - index.qmd
-      - roadmap.qmd
-      - section: "Validation"
-        contents: validation/*.qmd
+  navbar:
+    left:
+      - href: index.qmd
+        text: Home
+      - href: theory/index.qmd
+        text: Theory
+      - href: validation/index.qmd
+        text: Validation
+      - href: roadmap.qmd
+        text: Roadmap
 
 format:
   html:
     toc: true
-
-execute:
-  # A validation document whose code fails stops the render, so CI fails too.
-  error: false
+    html-math-method: mathjax
+    code-annotations: hover

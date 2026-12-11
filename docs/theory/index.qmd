@@ -1,0 +1,13 @@
+---
+title: "Theory"
+listing:
+  contents: "*.qmd"
+  sort: "date"
+  type: table
+  fields: [date, title, description]
+---
+
+One theory post per milestone, scoped to that milestone. Each post states the
+theory, the conventions and the acceptance criteria. It is reviewed before
+implementation starts, and the milestone's acceptance tests are derived from
+it. Reviews are kept in `theory/reviews/`.
