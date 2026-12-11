@@ -1,7 +1,7 @@
 # gpmlip
 
-Machine-learning interatomic potentials with Gaussian processes, built on
-[gpytorch](https://gpytorch.ai). Energies in eV, positions in Å, forces in eV/Å.
+Machine-learning interatomic potentials with Gaussian processes, in
+[torch](https://pytorch.org). Energies in eV, positions in Å, forces in eV/Å.
 
 Developed with an AI agent such as Claude Code. Tests, linting and type
 checking are configured, so the agent and you get the same pass/fail signal

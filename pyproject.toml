@@ -1,7 +1,7 @@
 [project]
 name = "gpmlip"
 version = "0.1.0"
-description = "Machine-learning interatomic potentials with Gaussian processes, built on gpytorch."
+description = "Machine-learning interatomic potentials with Gaussian processes, in torch."
 readme = "README.md"
 requires-python = ">= 3.12"
 dependencies = ["numpy"]

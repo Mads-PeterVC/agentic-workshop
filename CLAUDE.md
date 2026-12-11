@@ -5,8 +5,8 @@ decisions in every session. Add a line whenever the agent gets something wrong
 twice.
 
 ## Project
-gpmlip: machine-learning interatomic potentials with Gaussian processes, built
-on gpytorch. It fits energies and forces of atomic structures from reference
+gpmlip: machine-learning interatomic potentials with Gaussian processes, in
+torch. It fits energies and forces of atomic structures from reference
 (e.g. DFT) data, and predicts them with uncertainties.
 Spec, theory and validation documents live in docs/ (Quarto).
 Correctness first, then speed.

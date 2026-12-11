@@ -17,7 +17,7 @@ implementation, and a document in [Validation](validation/index.qmd).
 |---|---|---|
 | GP layer | Plain torch; GPyTorch reconsidered at milestone 6 | Observations are sums and derivatives over atoms (linear functionals), which GPyTorch's one-input-per-observation model does not express. agox-chg shows a hand-written torch layer works. |
 | Precision | float64 by default | Cholesky factorizations and marginal likelihoods are fragile in float32. |
-| Data model | torch-geometric `Data`/`Batch` with `pos`, `edge_index`, `shift_vectors`, `cell`, `batch`, built with matscipy | Same conventions as quail. The neighbour list only gives indices; displacements are computed in torch, so autograd gives forces and stress. |
+| Data model | torch-geometric `Data`/`Batch` with `pos`, `edge_index`, integer `shifts`, `cell`, `batch`, built with matscipy | Close to quail's conventions (differences listed in the milestone 0 post). The neighbour list only gives indices; displacements are computed in torch from integer shifts and the cell, so autograd gives forces and stress. |
 | Relation to quail | Standalone; quail is an optional featurizer | GP fitting (solves, streamed accumulation, marginal likelihood) differs from quail's Lightning training loop and keeps dependencies light. A quail head can wrap a fitted gpmlip model later. |
 | Relation to agox | No adapter planned | Any adaptation is done in agox. |
 | Large-scale benchmark | MPtrj | Energies and forces for ~1.5M structures; the training set of CHGNet, so it connects to agox-chg. |
