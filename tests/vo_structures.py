@@ -190,10 +190,11 @@ def _distance_to_kinks(x: float, period: float, offset: float) -> float:
 
 
 def kink_margin(atoms: Atoms, n_sigma: float = N_SIGMA) -> float:
-    """Smallest distance, in Å, of any pair or triplet from a truncation kink.
+    """Smallest distance, in Å, of any pair or triplet from a non-smooth point.
 
     Radial kinks are at kΔ ± n_σσ_r, angular kinks at kΔ_θ ± n_σσ_θ; a
-    triplet's angular distance is multiplied by its shorter edge.
+    triplet's angular distance is multiplied by its shorter edge. The angular
+    cutoff r_a counts too: the features are only C¹ there.
     """
     radial_cut = R_RADIAL + n_sigma * SIGMA_RADIAL
     d = neighbor_list("d", atoms, radial_cut)
@@ -201,6 +202,7 @@ def kink_margin(atoms: Atoms, n_sigma: float = N_SIGMA) -> float:
         (_distance_to_kinks(float(r), BIN_WIDTH, n_sigma * SIGMA_RADIAL) for r in d),
         default=np.inf,
     )
+    margin = min(margin, float(np.min(np.abs(d - R_ANGULAR), initial=np.inf)))
     width = np.pi / N_ANGULAR_BINS
     for r, r2, cos in triplets(atoms):
         theta = float(np.arccos(np.clip(cos, -1.0, 1.0)))

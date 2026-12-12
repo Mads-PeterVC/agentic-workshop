@@ -396,7 +396,8 @@ These are the acceptance criteria for milestone 1.
    respect to positions and strain, from autograd, equals central finite
    differences:
    - on rattled test structures with no pair or triplet near a kink;
-   - on random structures (hypothesis) with $n_\sigma = 8$;
+   - on random structures (hypothesis) with $n_\sigma = 8$, keeping every
+     pair at least $10^{-3}$ Å from $r_\text{a}$;
    - with exactly collinear triplets: the cubic fcc cell with
      $a = 3.61$ Å and a linear chain with 1.93 Å spacing. The test asserts
      that at least one triplet has $|\cos\theta| = 1$ exactly in floating
@@ -434,6 +435,11 @@ These are the acceptance criteria for milestone 1.
   structures with $n_\sigma = 4$ must therefore keep every pair at least
   $10^{-3}$ Å from the radial kinks and every triplet at least $10^{-3}$ Å
   ($r \cdot$ angle distance) from the angular kinks; the tests assert this.
+  Every finite-difference test structure, at any $n_\sigma$, also keeps every
+  pair at least $10^{-3}$ Å from $r_\text{a}$, where the features are only
+  $C^1$: on it a central difference errs in proportion to the step, about
+  $3 \times 10^{-6}$ at $10^{-5}$, six times the tolerance (see note 5 from
+  implementation).
 - Batching: exact on CPU, as in milestone 0.
 
 ## Decisions from review
@@ -460,6 +466,8 @@ $3 \times 10^{-15}$ on five structures. The labels A1–D4 refer to the review.
    $a = 3.61$ Å and a chain at 1.93 Å, asserting exact $|\cos\theta| = 1$.
 6. **Kink margins** (B1). Test structures keep $10^{-3}$ Å from kinks, and
    the tests assert it. Random-structure derivative tests use $n_\sigma = 8$.
+   Amended after implementation: all of them also keep $10^{-3}$ Å from
+   $r_\text{a}$ (note 5 from implementation).
 7. **agox's gradients and the deviations** (B2, B3, B4, B6). Deviations 3 and
    4 are stated precisely and marked confirmed by transcription; agox's
    gradients are a new deviation 5; the harmless `binwidth1` is noted.
@@ -514,3 +522,12 @@ $3 \times 10^{-15}$ on five structures. The labels A1–D4 refer to the review.
 4. **agox itself.** Running agox (the `agox` pixi environment) reproduced
    the review's prediction for deviation 3 exactly: bins 0–4 receive 0.20,
    0.35, 0.24, 0.13 and 0.05 of a triplet at $\theta = 0$.
+5. **The angular cutoff in finite-difference tests.** After the merge, the
+   random-cluster test drew a straight three-atom chain, 2 Å spacing, whose
+   end atoms are exactly $r_\text{a} = 4$ Å apart. Its strain derivative
+   missed the tolerance by a factor of six. The features are correct there;
+   the post already says the angular part is only $C^1$ at $r_\text{a}$, and
+   a central difference across a jump in the second derivative errs in
+   proportion to the step. Decision 6 had assumed $n_\sigma = 8$ removes every
+   non-smooth point. It removes the truncation kinks but not $r_\text{a}$, so
+   criterion 6 now keeps test pairs $10^{-3}$ Å from $r_\text{a}$ as well.

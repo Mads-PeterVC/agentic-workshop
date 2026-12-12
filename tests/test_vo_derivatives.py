@@ -14,6 +14,7 @@ from hypothesis import strategies as st
 
 from tests.vo_structures import (
     KINK_MARGIN,
+    R_ANGULAR,
     A,
     B,
     atomic,
@@ -88,10 +89,16 @@ coordinate = st.floats(
 def test_random_clusters_smooth_variant(
     positions: list[tuple[float, float, float]], species: list[int]
 ) -> None:
-    """With n_σ = 8 the truncation kinks are below rounding: no margin needed."""
+    """With n_σ = 8 the truncation kinks are below rounding.
+
+    The angular cutoff is only C¹ (f_c'' ≠ 0 at r_a), so pairs keep the same
+    margin from r_a as the n_σ = 4 tests keep from kinks.
+    """
     xyz = np.array(positions) + 6.0
     d = np.linalg.norm(xyz[:, None] - xyz[None], axis=-1)
-    assume(np.min(d[np.triu_indices(len(xyz), 1)]) >= 1.2)
+    pairs = d[np.triu_indices(len(xyz), 1)]
+    assume(np.min(pairs) >= 1.2)
+    assume(np.min(np.abs(pairs - R_ANGULAR)) >= KINK_MARGIN)
     atoms = Atoms(
         numbers=species[: len(xyz)], positions=xyz, cell=[16.0] * 3, pbc=False
     )
