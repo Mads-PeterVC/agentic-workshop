@@ -1,0 +1,651 @@
+---
+title: "Milestone 2: exact GP trained on energies"
+description: "Units, kernels, means, noise and the exact posterior: the core abstractions every later inference method reuses."
+date: 2026-12-12
+---
+
+::: {.callout-warning}
+## Status: draft, not reviewed
+Written from the design discussion of 2026-12-12 and from agox-chg's source
+(`modules/gaussian_process`, `modules/aggregators`, `modules/prior`), which
+is a reference, not a specification. Where this post deviates from agox-chg it
+says why ([Deviations from agox-chg](#deviations-from-agox-chg)). The review
+has not happened yet; nothing here is implemented.
+:::
+
+## Scope
+
+Milestone 2 builds the first complete model: from a batch of structures with
+energy labels to a fitted Gaussian process that predicts energies, forces and
+stress with uncertainties. It defines the abstractions that milestones 3–8
+reuse:
+
+- **units**: aggregation of atomic features into global, species or atomic
+  units with weights (milestone 0, Formulation item 2);
+- **hyperparameters** with bounds, optimized in a smooth unconstrained space;
+- **kernels** over unit features and species, composable, with a squared
+  exponential (RBF) with per-block length scales, a normalized dot product, a
+  signal scale and a species kernel;
+- **means**: a prior mean of the energy, starting with a fixed composition
+  fit, behind an interface that also admits means with hyperparameters and
+  with a covariance of their own;
+- **noise models** for energy observations;
+- the **model / posterior split**: a `GPModel` that holds the prior and its
+  marginal likelihood, and an immutable `ExactPosterior` from conditioning it
+  on training data;
+- **predictions**: energy, forces and stress by `energy_and_derivatives`, the
+  energy's standard deviation, its gradient with respect to positions, and on
+  request the exact variance of each force component;
+- an **ASE calculator**.
+
+Out of scope:
+
+- force and stress observations in training (milestone 3), and stress
+  uncertainty;
+- projected-process and variational inference (milestones 4 and 6), except
+  that the model / posterior split must not block them;
+- a Gaussian prior over reference energies and other means with a covariance
+  (the interface admits them, a test-only mean exercises it, none is shipped);
+- Matérn and full ARD kernels, feature scalers;
+- chunked or checkpointed kernel evaluation, GPU performance, and data sets
+  beyond about $2 \times 10^4$ units (see [Scale](#scale));
+- saving and loading a posterior (open question);
+- trainable featurizers (milestone 7): features are computed once per fit.
+
+## Units and conventions
+
+As in milestones 0 and 1: energies in eV, positions in Å, forces in eV/Å,
+stress in eV/Å³ with ASE's sign, float64 throughout. Signal scales and noise
+standard deviations are in eV; length scales are in the units of the features
+they divide. Variances are in eV², force variances in eV²/Å².
+
+## Model
+
+### Notation
+
+A training set has $n$ structures $s$ with energy labels $y_s$ (structures
+whose `has_energy` is false are left out). Structure $s$ has $N_s$ atoms with
+atomic numbers $Z_i$ and atomic features $\mathbf{x}_i \in \mathbb{R}^d$ from
+the featurizer (milestone 1).
+
+### Units
+
+An aggregation maps a batch and its atomic features to **units** $u$, each with
+features $\bar{\mathbf{x}}_u$, a weight $w_u > 0$, the structure $s(u)$ it
+belongs to and a species label $z_u$:
+
+| Aggregation | Units per structure | $\bar{\mathbf{x}}_u$ | $w_u$ | $z_u$ |
+|---|---|---|---|---|
+| `GlobalUnits` | 1 | `global_features` of the structure | 1 | 0 |
+| `SpeciesUnits` | one per species $A$ present | $\frac{1}{n_A}\sum_{i \in s,\, Z_i = A} \mathbf{x}_i$ | $n_A$ | $A$ |
+| `AtomicUnits` | $N_s$ | $\mathbf{x}_i$ | 1 | $Z_i$ |
+
+Units are stored as one object, `Units`, holding `features` $(U, d)$,
+`weight` $(U,)$, `graph` $(U,)$ and `species` $(U,)$ (int64), with
+$U$ the number of units in the batch. The weights define the sparse matrix
+$W \in \mathbb{R}^{n \times U}$, $W_{s u} = w_u [s(u) = s]$. $W$ is never
+formed densely: products with it are segment sums (`index_add`) over `graph`.
+agox-chg builds it as a dense `block_diag` of per-structure rows.
+
+An aggregation is an object with
+`__call__(featurizer, batch, pos, cell) -> Units`, differentiable in `pos`
+and `cell`. Species units for a species absent from a structure are not
+created (agox-chg creates them with zero features and weight 0).
+
+**Global units and the number of atoms.** Global units take their features
+from `global_features`, so the featurizer must implement `GlobalFeaturizer`
+(milestone 1). The global Valle–Oganov fingerprint is meaningful only across
+structures with the same number of atoms (milestone 1, decision 18). Fitting
+with global units on structures of different $N$ is an error, and the
+posterior records the training $N$ and refuses to predict for any other.
+
+### Prior
+
+A latent function $\varepsilon \sim \mathcal{GP}(0, k)$ over pairs
+$(\bar{\mathbf{x}}, z)$ gives the energy
+
+$$
+E_s = m_s + \sum_{u \in s} w_u\, \varepsilon(\bar{\mathbf{x}}_u, z_u),
+$$ {#eq-energy}
+
+with $m_s$ the prior mean of structure $s$ ([Means](#means)). The prior
+covariance of the energies of structures $s$ and $s'$ is
+
+$$
+\operatorname{cov}(E_s, E_{s'}) = \sum_{u \in s} \sum_{v \in s'} w_u w_v\,
+k(u, v) + c_{ss'} = \bigl(W K_{UU} W^\top\bigr)_{ss'} + c_{ss'},
+$$ {#eq-prior-cov}
+
+where $c_{ss'}$ is the mean's own covariance, zero unless the mean has one.
+
+### Observations
+
+Energy labels are observed with independent Gaussian noise,
+
+$$
+y_s = E_s + \eta_s, \qquad \eta_s \sim \mathcal{N}\bigl(0,\; \sigma^2 \nu(N_s)\bigr),
+$$ {#eq-noise}
+
+with a noise model $\nu$ chosen by the user:
+
+| `Noise(model=...)` | $\nu(N)$ | Meaning |
+|---|---|---|
+| `"per_atom"` (default) | $N$ | independent errors per atom; the standard deviation grows as $\sqrt{N}$, as in GAP |
+| `"per_structure"` | $1$ | the same error for every structure |
+| `"per_atom_squared"` | $N^2$ | the same error in the energy per atom |
+
+$\sigma$ is a hyperparameter (in eV). All three are equal up to a rescaling of
+$\sigma$ when every structure has the same $N$. Noise enters the observations,
+never the units: a white-noise kernel on units, as agox-chg's `Noise`, gives
+$\sum_{u \in s} w_u^2 \sigma^2$, which is $N \sigma^2$ for atomic units but
+$\sum_A n_A^2 \sigma^2$ for species units.
+
+With $\mathbf{r} = \mathbf{y} - \mathbf{m}$ the residuals and
+
+$$
+K = W K_{UU} W^\top + C + \Sigma, \qquad \Sigma = \operatorname{diag}\bigl(\sigma^2 \nu(N_s)\bigr),
+$$
+
+the training covariance, an $n \times n$ matrix.
+
+## Kernels
+
+### Interface
+
+A kernel is a `torch.nn.Module` with
+
+```
+forward(x1, z1, x2, z2) -> (n1, n2)
+```
+
+for features `x1` $(n_1, d)$, `x2` $(n_2, d)$ and species `z1`, `z2`. Kernels
+that ignore species ignore `z`. `k1 + k2` and `k1 * k2` build `Sum` and
+`Product` kernels. A kernel holds its hyperparameters as `Hyperparameter`
+modules ([Hyperparameters](#hyperparameters)). New kernels subclass `Kernel`
+and implement `forward`; nothing else in the model needs to know about them,
+provided they are positive semidefinite and, for forces, differentiable in
+`x1` and `x2`.
+
+### Kernels in milestone 2
+
+**RBF with per-block length scales.** For a partition of the feature
+dimensions into blocks $b$ with slices $S_b$,
+
+$$
+k_\text{RBF}(\mathbf{x}, \mathbf{x}') = \exp\Bigl(-\tfrac{1}{2}\sum_b
+\frac{\lVert \mathbf{x}_{S_b} - \mathbf{x}'_{S_b} \rVert^2}{\ell_b^2}\Bigr).
+$$ {#eq-rbf}
+
+With one block this is the isotropic RBF. `valle_oganov_blocks(featurizer,
+global_=False)` returns the radial and angular block slices of milestone 1
+(`radial_slices`, `angular_slices`, or their global counterparts). The
+blocks must partition $[0, d)$ exactly; this is checked at the first call.
+Per-block length scales replace hand-tuning $\eta_\text{a}$ (milestone 1,
+decision 16).
+
+The squared distance is evaluated as $\lVert \tilde{\mathbf{x}} \rVert^2 +
+\lVert \tilde{\mathbf{x}}' \rVert^2 - 2\,\tilde{\mathbf{x}} \cdot
+\tilde{\mathbf{x}}'$ on scaled features $\tilde{\mathbf{x}}_{S_b} =
+\mathbf{x}_{S_b} / \ell_b$, clamped at zero, so that memory is
+$O(n_1 n_2)$ rather than $O(n_1 n_2 d)$. Its gradient at coincident points is
+$2(\tilde{\mathbf{x}} - \tilde{\mathbf{x}}') = 0$, with no square root. The
+expansion loses about $\epsilon \lVert \tilde{\mathbf{x}} \rVert^2$ to
+cancellation; to keep this small the features are first centred by a fixed
+vector (the mean of the training unit features), which leaves the kernel
+unchanged.
+
+**Normalized dot product.**
+
+$$
+k_\text{dot}(\mathbf{x}, \mathbf{x}') =
+\left(\frac{\mathbf{x} \cdot \mathbf{x}'}{\lVert\mathbf{x}\rVert\,\lVert\mathbf{x}'\rVert}\right)^{\zeta},
+$$ {#eq-dot}
+
+with $\zeta$ a fixed positive integer (default 2), not a hyperparameter: a
+non-integer power of a negative dot product is undefined, and GNN features
+can have negative dot products. It is positive semidefinite as an integer
+power of a Gram matrix of unit vectors (Schur product theorem). A unit with
+$\lVert \mathbf{x} \rVert = 0$, such as a single atom's Valle–Oganov features
+(milestone 1, criterion 9), is an error.
+
+**Scale.** `Scale(k)` multiplies by $a^2$, with the signal scale $a$ (eV) a
+hyperparameter.
+
+**Species kernel.** `SpeciesKernel(k, species)`:
+
+$$
+k\bigl((\mathbf{x}, z), (\mathbf{x}', z')\bigr) = \delta_{z z'}\, a_z^2\,
+k_\text{base}(\mathbf{x}, \mathbf{x}'),
+$$ {#eq-species}
+
+with one signal scale $a_z$ per species in `species` and the base kernel's
+length scales shared across species. Units of different species are
+uncorrelated. Valle–Oganov atomic features do not encode the centre's species
+(milestone 1), so without this kernel a Cu and an O atom with similar
+environments would be correlated. Features that already encode species
+(milestone 5) can use `Scale` instead. The species kernel rejects global
+units ($z = 0$). The base kernel of a `SpeciesKernel` should carry no scale of
+its own; a scale there is not identifiable.
+
+Typical kernels:
+
+| Units | Kernel |
+|---|---|
+| global | `Scale(RBF(blocks=valle_oganov_blocks(vo, global_=True)))` |
+| species, atomic | `SpeciesKernel(RBF(blocks=valle_oganov_blocks(vo)), vo.species)` |
+
+## Hyperparameters
+
+A `Hyperparameter` holds a positive value $\theta$ (a scalar or a vector, such
+as one length scale per block), bounds $0 < \theta_\text{lo} <
+\theta_\text{hi}$ and an unconstrained raw parameter $u$:
+
+$$
+\theta = \exp\bigl(\log\theta_\text{lo} + (\log\theta_\text{hi} -
+\log\theta_\text{lo})\, \operatorname{sigmoid}(u)\bigr).
+$$ {#eq-transform}
+
+The optimizer works on $u$. $\theta$ stays strictly inside its bounds, and the
+gradient with respect to $u$ is never exactly zero. agox-chg clips $\theta$ to
+its bounds instead, which gives a zero gradient outside them, so a
+hyperparameter that leaves its bounds never comes back. An initial value
+outside the open interval is an error. A hyperparameter can be `fixed`, which
+removes it from optimization.
+
+**Automatic initial values.** Every hyperparameter of the built-in kernels and
+noise model accepts `"auto"` (the default) for its initial value and bounds.
+They are resolved once, at the first fit, from the training data, and then
+kept:
+
+- length scale of block $b$: $\ell_b$ = median of the non-zero pairwise
+  distances $\lVert \bar{\mathbf{x}}_{S_b} - \bar{\mathbf{x}}'_{S_b}\rVert$
+  over at most 1000 training units drawn with a fixed seed; bounds
+  $[\ell_b / 100,\; 100\,\ell_b]$;
+- signal scale: $a = \operatorname{std}(\mathbf{r}) / \sqrt{\operatorname{mean}_s
+  \sum_{u \in s} w_u^2}$, the scale at which uncorrelated units reproduce the
+  spread of the residuals; bounds $[a/100,\; 100\,a]$;
+- noise: $\sigma = 10^{-2} \operatorname{std}(\mathbf{r}) /
+  \sqrt{\operatorname{mean}_s \nu(N_s)}$; bounds $[10^{-3}\sigma,\;
+  100\,\sigma]$.
+
+These are heuristics that only set the starting point and the search box;
+explicit values override them.
+
+## Means
+
+### Interface
+
+A mean is a `torch.nn.Module` with
+
+- `fit(batch) -> None`: called once by `GPModel.fit`, before hyperparameter
+  optimization, with the training batch. It may do nothing.
+- `forward(batch, pos, cell) -> (n_graphs,)`: the prior mean $m_s$. It is an
+  `EnergyFunction` (milestone 0), so a mean may depend on positions, for
+  example a pair potential, and its forces are included in the predictions.
+- `covariance(batch_a, batch_b) -> (n_a, n_b) | None`: the mean's own prior
+  covariance $c_{ss'}$ in @eq-prior-cov, or `None` (the default). A mean
+  with a covariance does not depend on positions.
+
+A mean's `Hyperparameter`s are optimized with the kernel's and the noise's,
+because they are parameters of the same `GPModel`. This admits fixed means
+(composition fit), means with hyperparameters (a learned constant) and means
+with a covariance (a Gaussian prior over reference energies, which adds
+$c_{ss'} = \mathbf{n}_s^\top B\, \mathbf{n}_{s'}$ for composition vectors
+$\mathbf{n}_s$ and prior covariance $B$).
+
+### Means in milestone 2
+
+- `ZeroMean`: $m_s = 0$.
+- `CompositionMean(species)`: $m_s = \mathbf{n}_s^\top \boldsymbol{\beta}$
+  with $\mathbf{n}_s$ the number of atoms of each species. `fit` sets
+  $\boldsymbol{\beta}$ to the minimum-norm least-squares solution of
+  $N \boldsymbol{\beta} \approx \mathbf{y}$ over the labelled training
+  structures (pseudo-inverse with relative cutoff $10^{-10}$ of the largest
+  singular value), and $\boldsymbol{\beta}$ is then fixed. At fixed
+  composition this gives a constant mean equal to the mean training energy.
+  Predicting for a structure that contains a species absent from every
+  training structure is an error, because its reference energy is not
+  determined. This is agox-chg's `Composition` prior.
+
+## Model and posterior
+
+### `GPModel`
+
+```
+GPModel(featurizer, units, kernel, mean=CompositionMean(...), noise=Noise())
+```
+
+a `torch.nn.Module` holding the prior: featurizer, aggregation, kernel, mean
+and noise. Its parameters are exactly the raw hyperparameters. It provides
+
+- `log_marginal_likelihood(train) -> scalar`, for a batch with energy labels;
+- `fit(train, optimize=True, settings=OptimizationSettings()) -> ExactPosterior`:
+  1. check the training batch (at least two labelled structures; for global
+     units, one $N$);
+  2. compute the atomic features and the units once, without gradients;
+  3. `mean.fit(train)`, then resolve `"auto"` hyperparameters;
+  4. if `optimize`, optimize the hyperparameters in place
+     ([Optimization](#optimization));
+  5. condition on the training data and return an `ExactPosterior`.
+
+The model is mutable: its hyperparameters are its state, and a later fit
+starts from them.
+
+### Log marginal likelihood
+
+With the Cholesky factor $K = L L^\top$ and $\boldsymbol{\alpha} = K^{-1}
+\mathbf{r}$,
+
+$$
+\log p(\mathbf{y}) = -\tfrac{1}{2}\, \mathbf{r}^\top \boldsymbol{\alpha}
+- \sum_s \log L_{ss} - \tfrac{n}{2} \log 2\pi .
+$$ {#eq-lml}
+
+$n$ is the number of observations. agox-chg's additive strategy uses the
+number of units here, which changes the value but not the gradient. Solves use
+the Cholesky factor and triangular solves, never an explicit inverse. If the
+Cholesky factorization fails, an error is raised that reports the smallest
+diagonal entry and the hyperparameters. No jitter is added silently: the noise
+lower bound keeps $K$ positive definite in exact arithmetic.
+
+### `ExactPosterior`
+
+`fit` returns an immutable object holding a frozen copy of the model
+(hyperparameters with `requires_grad=False`), the training batch, the
+training units, $L$, $\boldsymbol{\alpha}$, $\boldsymbol{\beta}_U =
+W^\top \boldsymbol{\alpha}$, the centring vector of the RBF and, for global
+units, the training $N$. Changing the `GPModel` afterwards does not change the
+posterior. Projected-process and variational inference (milestones 4 and 6)
+add their own posterior types for the same `GPModel`.
+
+For test structures $*$ with units $U_*$, the posterior mean and covariance of
+the energies are
+
+$$
+\bar{E}_* = m_* + W_* K_{U_* U}\, \boldsymbol{\beta}_U + C_{*n} \boldsymbol{\alpha},
+$$ {#eq-mean}
+
+$$
+\operatorname{cov}(E_*) = K_{**} - V^\top V, \qquad
+V = L^{-1} \bigl(W K_{U U_*} W_*^\top + C_{n*}\bigr),
+$$ {#eq-cov}
+
+with $K_{**} = W_* K_{U_* U_*} W_*^\top + C_{**}$ the prior covariance of the
+test energies. These are the latent energies: the observation noise is not
+included. The energy variance of a structure is the diagonal of
+@eq-cov. It includes the covariance between units of the same structure,
+$\sum_{u, v \in s} w_u w_v [k(u,v) - \ldots]$. agox-chg's additive strategy
+instead sums the units' own variances with weight $w_u$, not $w_u^2$, and
+leaves out the cross terms, so its energy variance is wrong for species and
+atomic units.
+
+The posterior provides
+
+- `__call__(batch, pos, cell) -> (n_graphs,)`: $\bar{E}_*$, an
+  `EnergyFunction`;
+- `predict(batch, forces=True, stress=False, energy_std=True,
+  energy_std_gradient=False, forces_std=False) -> dict[str, Tensor]`;
+- `energy_covariance(batch) -> (n_graphs, n_graphs)`: the full matrix
+  @eq-cov.
+
+### Predictions
+
+- **Energy, forces, stress**: $\bar{E}_*$ through `energy_and_derivatives`
+  (milestone 0): $\mathbf{F} = -\partial \bar{E}_* / \partial \mathbf{r}$ and
+  the stress from the strain derivative. Forces and stress of the mean are
+  included.
+- **`energy_std`**: $\sigma_E = \sqrt{\max(\operatorname{var} E_*, 0)}$,
+  shape `(n_graphs,)`. Negative variances come only from rounding.
+- **`energy_std_gradient`**: $\partial \sigma_E / \partial \mathbf{r} =
+  (\partial \operatorname{var} E_* / \partial \mathbf{r}) / (2\sigma_E)$, shape
+  `(n_atoms, 3)`, by one backward pass. Where $\sigma_E = 0$ it is set to
+  zero rather than divided by zero. This is not a force uncertainty. It is
+  what an uncertainty-aware force needs: for the lower confidence bound
+  $E - \kappa\sigma_E$ of agox's relaxations, the force is
+  $\mathbf{F} + \kappa\, \partial \sigma_E / \partial \mathbf{r}$. It is
+  agox-chg's `uncertainty_forces`. Off by default.
+- **`forces_std`**: the exact posterior standard deviation of each force
+  component, shape `(n_atoms, 3)`. Off by default, because it costs about
+  $3N$ derivative passes per structure. See below.
+
+### Exact force variance
+
+The latent force is $F_{ic} = -\partial E / \partial r_{ic}$, a linear
+functional of $\varepsilon$, so its posterior variance is the mixed
+derivative of the posterior energy covariance at coincident arguments:
+
+$$
+\operatorname{var} F_{ic} = \left.\frac{\partial^2
+\kappa(\mathbf{r}, \mathbf{r}')}{\partial r_{ic}\, \partial r'_{ic}}
+\right|_{\mathbf{r}' = \mathbf{r}}
+- \left\lVert \frac{\partial \mathbf{v}(\mathbf{r})}{\partial r_{ic}}
+\right\rVert^2 ,
+$$ {#eq-force-var}
+
+where $\kappa(\mathbf{r}, \mathbf{r}')$ is the prior covariance of the energy
+of one structure at positions $\mathbf{r}$ and $\mathbf{r}'$, and
+$\mathbf{v}(\mathbf{r}) = L^{-1} \mathbf{k}(\mathbf{r})$ is the column of
+$V$ for that structure. The first term is the prior force variance. It is
+computed with **two separate autograd leaves** for $\mathbf{r}$ and
+$\mathbf{r}'$ (featurizing each), so the mixed derivative involves only first
+derivatives of the features, as milestone 1 requires
+([Smoothness and derivatives](01_valle_oganov.qmd#smoothness-and-derivatives)).
+The second term needs the Jacobian of $\mathbf{v}$, $n \times 3N$, by forward
+mode (one pass per force component) or reverse mode (one per training
+structure), whichever is smaller. Each term costs about $3N$ passes, hence
+the opt-in. This is the force–force covariance machinery of milestone 3,
+built and checked here on predictions first. The stress has no variance in
+milestone 2.
+
+### ASE calculator
+
+`GPCalculator(posterior, energy_std_gradient=False, forces_std=False)`, an ASE
+`Calculator` with properties `energy`, `free_energy` (equal to `energy`: the
+model is trained on force-consistent energies, milestone 0), `forces`,
+`stress`, `energy_std`, and, when switched on, `energy_std_gradient` and
+`forces_std`. It builds the graph with `StructureGraph.from_atoms(atoms,
+cutoff=featurizer.cutoff)`. Stress follows milestone 0: it is an error for a
+singular cell.
+
+## Optimization
+
+The objective is $-\log p(\mathbf{y}) / n$ as a function of the raw parameters
+$u$ of all non-fixed hyperparameters (kernel, noise and mean), minimized with
+`torch.optim.LBFGS` and a strong-Wolfe line search. Dividing by $n$ makes the
+gradient tolerance independent of the data set size.
+
+`OptimizationSettings`: `restarts` (default 4), `max_iter` (default 500 per
+start), `tolerance_grad` (default $10^{-7}$), `seed` (default 0). The first
+start is the current hyperparameters; each restart draws every non-fixed
+hyperparameter log-uniformly within its bounds from a `torch.Generator`
+seeded with `seed`. The result with the highest log marginal likelihood is
+kept. A start whose Cholesky factorization fails ends, and is recorded; if
+every start fails, `fit` raises. The posterior carries an `OptimizationReport`
+listing, per start, the initial and final hyperparameters, the log marginal
+likelihood, the number of iterations and whether it converged or failed.
+
+agox-chg uses Adam for a fixed number of steps with clipping. L-BFGS is
+deterministic, needs no learning rate, and reaches an interior optimum to a
+gradient tolerance, which the comparison with scikit-learn needs. At a bound,
+$u$ grows without limit and the run ends at `max_iter`; the report shows
+which hyperparameters ended within $10^{-3}$ in $\log\theta$ of a bound.
+
+## Deviations from agox-chg
+
+| agox-chg | gpmlip | Why |
+|---|---|---|
+| dense `block_diag` of weights $L$ | sparse units with segment sums | memory $O(U)$ instead of $O(nU)$ |
+| bounds by clipping, Adam with restarts | smooth bounds @eq-transform, L-BFGS | no dead gradients; deterministic |
+| unit-level `Noise` kernel plus a fixed strategy noise | observation noise @eq-noise with a chosen $\nu(N)$ | consistent across aggregations |
+| energy variance: $\sum_u w_u \operatorname{var}\varepsilon_u$ | $\operatorname{diag}$ of @eq-cov | the correct variance includes $w_u^2$ and the cross terms |
+| $\log 2\pi$ term with the number of units | with the number of observations | the marginal likelihood value |
+| explicit inverse `cholesky_inverse` | triangular solves | accuracy |
+| `uncertainty_forces` called a force uncertainty | `energy_std_gradient`, named for what it is; exact `forces_std` separately | the two answer different questions |
+| no species distinction in the kernel | `SpeciesKernel` | Valle–Oganov features do not encode the centre species |
+| global units by mean pooling, any featurizer | global fingerprint only, fixed $N$ | milestone 1, decision 18 |
+| absent species units with weight 0 | not created | no dead units |
+| `StandardScaler`, `normalize_y` | none; length scales and scale set from data | per-block length scales make feature scaling redundant |
+
+## Scale
+
+The exact GP forms $K_{UU}$ ($U^2$ entries) inside the marginal likelihood,
+and autograd keeps it for the backward pass. At $U = 2 \times 10^4$ that is
+3.2 GB per copy. Milestone 2 targets data sets up to about $10^3$ structures
+with global units, or about $2 \times 10^4$ units in total with species and
+atomic units, on a laptop. The $n \times n$ solve is negligible next to that.
+Prediction forms $K_{U_* U}$, $U_* \times U$, for one batch of test
+structures. Chunking with recomputation in the backward pass is possible later
+but not planned: projected-process inference (milestone 4) is the route to
+large data.
+
+## Module layout
+
+| Module | Contents |
+|---|---|
+| `gpmlip.units` | `Units`, `GlobalUnits`, `SpeciesUnits`, `AtomicUnits` |
+| `gpmlip.hyperparameters` | `Hyperparameter` |
+| `gpmlip.kernels` | `Kernel`, `Sum`, `Product`, `Scale`, `SpeciesKernel`, `RBF`, `NormalizedDot`, `valle_oganov_blocks` |
+| `gpmlip.means` | `Mean`, `ZeroMean`, `CompositionMean` |
+| `gpmlip.noise` | `Noise` |
+| `gpmlip.gp` | `GPModel`, `ExactPosterior`, `OptimizationSettings`, `OptimizationReport` |
+| `gpmlip.calculator` | `GPCalculator` |
+
+No existing public signature changes. scikit-learn is added as a development
+dependency, for tests and validation only.
+
+## Invariants and checks
+
+These are the acceptance criteria for milestone 2. Test data are generated by
+gpmlip and ASE, never stored: rattled 7-atom Lennard-Jones clusters (argon
+parameters of milestone 0) in a non-periodic 20 Å box for global units, and
+8-atom fcc Cu–Au cells of random composition with ASE's `EMT` for species and
+atomic units. Finite-difference tests follow milestone 1's rules on kinks:
+$n_\sigma = 8$, or asserted margins of $10^{-3}$ Å from every radial and
+angular kink and from $r_\text{a}$.
+
+1. **scikit-learn, fixed hyperparameters.** For global units with an isotropic
+   `Scale(RBF)`, `ZeroMean` and per-structure noise, the log marginal
+   likelihood, the posterior mean and `energy_std` equal those of
+   `GaussianProcessRegressor(ConstantKernel(a²) * RBF(ℓ), alpha=σ²,
+   optimizer=None, normalize_y=False)` on the same global features.
+2. **scikit-learn, optimized.** With the noise learned (scikit-learn:
+   `+ WhiteKernel`, `alpha=0`) and the same start, no restarts on either side:
+   gpmlip's optimum has a log marginal likelihood at least scikit-learn's, and
+   the hyperparameters agree. The test asserts that the optimum is interior.
+3. **Dense reference.** For each aggregation, with the species kernel and the
+   composition mean, the log marginal likelihood equals
+   `MultivariateNormal(m, K).log_prob(y)` with $K$ built densely from
+   @eq-prior-cov and @eq-noise, and the posterior mean and the full
+   `energy_covariance` equal the dense formulas with `torch.linalg.solve`.
+   This covers the weights, the cross terms of the energy variance, all three
+   noise models and $n$ in the constant.
+4. **Aggregations agree.** With a linear kernel $k = \delta_{zz'}\,
+   \mathbf{x} \cdot \mathbf{x}'$ (defined in the test, through the `Kernel`
+   interface), species and atomic units give the same prior covariance,
+   marginal likelihood and predictions: $\sum_A (\sum_{i \in A}
+   \mathbf{x}_i) \cdot (\sum_{j \in A} \mathbf{x}'_j)$ either way.
+5. **Mean interface.** A mean defined in the test with a constant prior
+   $\mathcal{N}(0, b^2)$ (covariance $b^2 \mathbf{1}\mathbf{1}^\top$) gives
+   the same marginal likelihood and predictions as `ZeroMean` with the kernel
+   plus a constant kernel $b^2$ (also defined in the test), for global units.
+   A mean with a `Hyperparameter` has it optimized.
+6. **Forces and stress.** Forces equal central finite differences of the
+   posterior energy with respect to positions, and stress with respect to
+   strain, for each aggregation, with composition mean, and for the global
+   units of a periodic structure (the global fingerprint depends on $V$).
+7. **Energy std gradient.** `energy_std_gradient` equals central finite
+   differences of `energy_std`, on a structure away from the training data.
+8. **Exact force variance.** `forces_std`² equals the second-order central
+   difference of `energy_covariance` on a batch of four displaced copies,
+   $[\kappa_{++} - \kappa_{+-} - \kappa_{-+} + \kappa_{--}] / (4h^2)$, for
+   each aggregation. It is non-negative. Not requesting it adds no keys to
+   the result.
+9. **Hyperparameters.** @eq-transform keeps $\theta$ inside its bounds for
+   $u \in [-50, 50]$; value → $u$ → value round-trips; $\partial\theta/\partial
+   u > 0$ for finite $u$; an initial value outside the bounds raises; fixed
+   hyperparameters are not changed by optimization. The autograd gradient of
+   the log marginal likelihood with respect to $u$ equals central finite
+   differences.
+10. **Optimization.** The final log marginal likelihood is not below the
+    initial one; two fits with the same seed give identical hyperparameters;
+    the kept result is the best start in the report; restart draws lie
+    within the bounds.
+11. **Immutability.** Changing the model's hyperparameters after `fit` does
+    not change the posterior's predictions, and the posterior's parameters
+    do not require gradients.
+12. **Invariance and batching.** Predicted energy and `energy_std` are
+    invariant, and forces rotate, under rotation and translation; the
+    prediction for a batch equals those for each structure alone;
+    permuting the training structures does not change predictions.
+13. **Errors.** Global units with training structures of different $N$, and a
+    prediction with another $N$; a `SpeciesKernel` given global units; RBF
+    blocks that do not partition the features; a zero-norm unit in
+    `NormalizedDot`; a prediction with a species absent from the training
+    data under `CompositionMean`; fewer than two labelled training
+    structures; stress of a singular cell through the calculator.
+14. **Calculator.** `GPCalculator` returns the posterior's energy, forces,
+    stress and standard deviations for an `Atoms` object, and `free_energy`
+    equals `energy`.
+15. **Precision.** Every float tensor in units, kernels, the posterior and the
+    predictions is float64.
+
+### Tolerances
+
+Every comparison below asserts the condition number it relies on: the test
+data and hyperparameters are chosen so that $\kappa(K) \le 10^{6}$.
+
+- scikit-learn, fixed hyperparameters: $10^{-8}$ relative for the log
+  marginal likelihood, $10^{-8} \operatorname{std}(\mathbf{y})$ for mean and
+  standard deviation. Both use Cholesky in float64; they differ in the
+  squared-distance formula (scikit-learn subtracts, gpmlip expands after
+  centring) and summation order. The expected error is about
+  $\kappa(K)\,\epsilon$ times the scale, $\approx 2 \times 10^{-10}$.
+- scikit-learn, optimized: the log marginal likelihoods within $10^{-6}$
+  relative, hyperparameters within $10^{-3}$ relative, with an interior
+  optimum at least 0.1 from every bound in $\log\theta$. Both stop on a
+  gradient tolerance, so hyperparameters agree only to about the square root
+  of the objective's tolerance.
+- Dense reference, aggregations agree, mean interface, batching,
+  permutations: $10^{-10}$ relative.
+- Invariance: $10^{-10}$ relative, from rounding in the rotated positions
+  propagated through the solve.
+- Finite differences of energy and `energy_std`: step $10^{-5}$ Å and
+  $10^{-5}$ strain; tolerance $10^{-6}$ times the largest component of the
+  quantity compared plus $10^{-9}$ eV/Å. To be measured by the review.
+- Exact force variance: step $h = 10^{-4}$ Å; tolerance $10^{-5}$ times the
+  largest prior force variance (the first term of @eq-force-var), because
+  the second difference cancels in $\kappa$, whose scale is the prior
+  variance. To be measured by the review.
+- Hyperparameter round trip: $10^{-12}$ relative.
+
+## Validation
+
+The validation document will show:
+
+- agreement with scikit-learn for global features, fixed and optimized;
+- forces equal to $-\nabla E$ by finite differences;
+- learning curves of energy and force errors against training set size for
+  the three aggregations, on Cu–Au EMT data, and for global units on
+  Lennard-Jones clusters;
+- calibration of `energy_std`: the distribution of
+  $(y - \bar{E}) / \sqrt{\sigma_E^2 + \sigma^2 \nu(N)}$ on held-out
+  structures;
+- the cost of `forces_std` against $N$ next to that of `energy_std_gradient`.
+
+## Open questions
+
+1. Should `energy_std` include the observation noise, as an option? The
+   draft gives the latent standard deviation only.
+2. `CompositionMean` fits by ordinary least squares on total energies. Under
+   per-atom noise, weighted least squares ($1/N_s$) would be consistent with
+   @eq-noise. Keep agox-chg's choice?
+3. A species absent from the training data is an error under
+   `CompositionMean`. agox's use cases have fixed composition; is the error
+   ever in the way?
+4. Are the `"auto"` heuristics good starting points? The validation document
+   will show the optimized values against them.
+5. Persistence of a posterior (`torch.save` of the object, or a state dict
+   with the training batch) is left for a later milestone.
+6. A zero-norm unit in `NormalizedDot` is an error. A single isolated atom is
+   a legitimate structure for atomic units; should its kernel value be
+   defined instead (for example as 1 with itself and 0 with others)?
