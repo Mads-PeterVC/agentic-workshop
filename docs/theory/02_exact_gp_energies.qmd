@@ -5,7 +5,7 @@ date: 2026-12-12
 ---
 
 ::: {.callout-note}
-## Status: reviewed, not implemented
+## Status: reviewed, implemented and validated
 Written from the design discussion of 2026-12-12 and from agox-chg's source
 (`modules/gaussian_process`, `modules/aggregators`, `modules/prior`), which
 is a reference, not a specification. Reviewed on 2026-12-13. The review is
@@ -18,7 +18,12 @@ and test data with a single atom count. It also reshaped the API: inference
 is separate from the model, and every uncertainty is derived from one energy
 cross-covariance. The decisions are listed at the
 [end of this post](#decisions-from-review) and are applied to the text above
-them.
+them. The implementation is the modules of the [module layout](#module-layout);
+the [notes from implementation](#notes-from-implementation) record what it
+added to this post. The [validation document](../validation/02_exact_gp_energies.qmd)
+confirms the model and corrects two expectations here: on noise-free data the
+noise does not reach its lower bound, and for species units a signal scale
+ends at its upper bound (notes 4 and 5).
 :::
 
 ## Scope
@@ -171,7 +176,9 @@ never the units.
 converged DFT) the optimized $\sigma$ goes to its lower bound, which then sets
 the conditioning of $K$ and the effective regularization of the fit. This is
 a deliberate choice: the lower bound of $\sigma$ is the regularization floor,
-and the optimization report shows when it is reached.
+and the optimization report shows when it is reached. (The validation found
+otherwise for Valle–Oganov features: see note 4 of the
+[notes from implementation](#notes-from-implementation).)
 
 With $\mathbf{r} = \mathbf{y} - \mathbf{m}$ the residuals and
 
@@ -915,3 +922,37 @@ review.
     choice and reported when reached.
 25. **Length-scale bounds unchanged** (D9). The upper bound stays at 100 times
     the median distance, and a block at it is reported as a bound hit.
+
+## Notes from implementation
+
+1. **Fixed hyperparameters hold their value exactly.** A fixed element of a
+   `Hyperparameter` returns its stored value rather than the transform of its
+   raw parameter, so a fixed $\ell_b = 1$ is exactly 1 and receives no
+   gradient. The transform itself is evaluated as $\theta_\text{lo} +
+   \theta_\text{lo}\,\operatorname{expm1}(\Delta\,\operatorname{sigmoid}(u))$
+   for $u \le 0$ and its mirror image from $\theta_\text{hi}$, the same
+   function as @eq-transform, written so that $\theta$ stays distinct from the
+   bound further into each tail.
+2. **Within-structure blocks** of a test batch are formed for groups of
+   structures of at most 2048 units, so that variances of large test batches
+   take bounded memory. A start of the optimizer that reaches torch's
+   evaluation cap ($1.25 \times$ `max_iter`) is reported as `max_iter`.
+3. **Two defects in the acceptance tests**, found when the implementation
+   first ran and fixed with the user's approval before the implementation was
+   committed. Reference values built with `torch.tensor` and no dtype were
+   float32, whose rounding exceeds the $10^{-10}$ and $10^{-12}$ tolerances;
+   they are float64 now. The every-start-fails test used a threshold inside
+   its kernel hyperparameter's bounds, so a restart could draw a value that
+   succeeds; its threshold is now the lower bound.
+4. **The noise floor is not reached** on the noise-free EMT and
+   Lennard-Jones data of the validation. The optimized $\sigma$ ends between
+   0.2 and 6 times its auto value, far above the lower bound of $10^{-3}$
+   times it: the noise absorbs model error. The lower bound remains the
+   regularization floor, but for these features it is not the active one.
+5. **The auto signal scale is too small when length scales grow.** In the
+   validation, length scales grow 10 to 100 times beyond the median distance,
+   and for species units a signal scale ends at its upper bound, 100 times
+   its auto value: wide squared exponentials and large amplitudes trade off
+   along a ridge of the likelihood. Predictions are good there. Widening the
+   auto bounds of the signal scale, or tying them to the length scales, is
+   left to a later milestone.
