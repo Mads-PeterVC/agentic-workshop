@@ -1,0 +1,631 @@
+---
+title: "Milestone 2: exact GP on energies, validation"
+description: "Agreement with scikit-learn, forces against finite differences, learning curves for the three aggregations, calibration of the energy uncertainty, optimized hyperparameters, and the cost of the force covariance."
+date: 2026-12-13
+---
+
+```{python}
+#| echo: false
+#| warning: false
+import math
+import time
+import warnings
+
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+from ase import Atoms
+from ase.build import bulk
+from ase.calculators.emt import EMT
+from ase.calculators.singlepoint import SinglePointCalculator
+from ase.neighborlist import neighbor_list
+from IPython.display import Markdown
+from sklearn.gaussian_process import GaussianProcessRegressor
+from sklearn.gaussian_process.kernels import RBF as SkRBF
+from sklearn.gaussian_process.kernels import ConstantKernel, WhiteKernel
+from torch_geometric.data import Batch
+
+from gpmlip import (
+    RBF,
+    AtomicUnits,
+    CompositionMean,
+    ExactInference,
+    GlobalUnits,
+    GPModel,
+    Hyperparameter,
+    Noise,
+    OptimizationSettings,
+    PerAtom,
+    PerStructure,
+    Scale,
+    SpeciesKernel,
+    SpeciesUnits,
+    StructureGraph,
+    ValleOganov,
+    ZeroMean,
+    energy_and_derivatives,
+    lennard_jones,
+    valle_oganov_blocks,
+)
+
+warnings.filterwarnings("ignore", category=UserWarning)
+
+AR, CU, AU = 18, 29, 79
+AR_SIGMA, AR_EPSILON = 3.4, 0.0104  # Å, eV: argon, as in milestone 0
+AR_R_CUT = 3 * AR_SIGMA
+N_SIGMA = 8.0  # smooth features, as in the acceptance tests
+R_ANGULAR = 4.0  # Å, the angular cutoff, where features are only C¹
+
+
+def batch_of(atoms_list, cutoff):
+    return Batch.from_data_list([StructureGraph.from_atoms(a, cutoff) for a in atoms_list])
+
+
+def lj_labelled(atoms):
+    """Attach Lennard-Jones energy and forces, computed by gpmlip."""
+    batch = batch_of([atoms], AR_R_CUT)
+    result = energy_and_derivatives(
+        lambda b, p, c: lennard_jones(b, p, c, AR_SIGMA, AR_EPSILON, AR_R_CUT), batch
+    )
+    atoms.calc = SinglePointCalculator(
+        atoms, energy=float(result["energy"][0]), forces=result["forces"].numpy()
+    )
+    return atoms
+
+
+def lj_clusters(n, seed, n_atoms=7, box=20.0):
+    """Compact random 7-atom argon clusters in one 20 Å box."""
+    rng = np.random.default_rng(seed)
+    out = []
+    while len(out) < n:
+        pos = [np.zeros(3)]
+        while len(pos) < n_atoms:
+            d = rng.normal(size=3)
+            candidate = pos[rng.integers(len(pos))] + rng.uniform(3.5, 4.3) * d / np.linalg.norm(d)
+            if min(np.linalg.norm(candidate - p) for p in pos) > 3.4:
+                pos.append(candidate)
+        positions = np.array(pos)
+        positions += box / 2 - positions.mean(axis=0)
+        atoms = Atoms("Ar" * n_atoms, positions=positions, cell=[box] * 3, pbc=False)
+        out.append(lj_labelled(atoms))
+    return out
+
+
+def cuau_cells(n, seed, repeats=(1, 2, 3), rattle=0.1):
+    """fcc Cu–Au cells of 4, 8 and 12 atoms, random composition, rattled,
+    with EMT energies and forces."""
+    rng = np.random.default_rng(seed)
+    out = []
+    for k in range(n):
+        repeat = repeats[k % len(repeats)]
+        n_atoms = 4 * repeat
+        is_au = rng.random(n_atoms) < rng.uniform(0.0, 1.0)
+        a = (3.61 + 0.47 * float(is_au.mean())) * rng.uniform(0.98, 1.02)
+        atoms = bulk("Cu", "fcc", a=a, cubic=True).repeat((repeat, 1, 1))
+        atoms.numbers = np.where(is_au, AU, CU)
+        atoms.positions += rng.normal(scale=rattle, size=(n_atoms, 3))
+        atoms.wrap()
+        atoms.calc = EMT()
+        energy, forces = atoms.get_potential_energy(), atoms.get_forces()
+        atoms.calc = SinglePointCalculator(atoms, energy=energy, forces=forces)
+        out.append(atoms)
+    return out
+
+
+def table(header, rows):
+    lines = ["| " + " | ".join(str(h) for h in header) + " |", "|" + "---|" * len(header)]
+    lines += ["| " + " | ".join(str(c) for c in row) + " |" for row in rows]
+    return Markdown("\n".join(lines))
+
+
+def n_atoms_of(batch):
+    return torch.bincount(batch.batch, minlength=int(batch.cell.shape[0])).to(torch.float64)
+
+
+lj_fz = ValleOganov((AR,), n_sigma=N_SIGMA)
+cuau_fz = ValleOganov((CU, AU), n_sigma=N_SIGMA)
+```
+
+This document checks the exact GP of
+[milestone 2](../theory/02_exact_gp_energies.qmd). The acceptance tests check
+the formulas: dense references, scikit-learn, finite differences and the
+optimizer's bookkeeping. This document asks what they do not: whether the model
+learns, whether its uncertainty is calibrated, where the optimizer takes the
+hyperparameters, and what the force covariance costs. All data are generated
+when the document renders. Cu–Au cells of 4, 8 and 12 atoms with ASE's EMT
+energies and forces test species and atomic units. Seven-atom Lennard-Jones
+argon clusters in one 20 Å box test global units. Every model is trained on
+energies only; forces are predicted, never fitted.
+
+## Agreement with scikit-learn
+
+For global units, an isotropic `Scale(RBF)`, `ZeroMean` and per-structure noise
+make gpmlip's model identical to scikit-learn's `GaussianProcessRegressor` on
+the same global features. Fixed hyperparameters, on a grid of length scales
+(0.3, 1 and 3 times the median distance) and noise levels:
+
+```{python}
+#| echo: false
+sk_train = batch_of(lj_clusters(20, seed=3), lj_fz.cutoff)
+sk_test = batch_of(lj_clusters(10, seed=4), lj_fz.cutoff)
+x = lj_fz.global_features(sk_train, sk_train.pos, sk_train.cell).detach().numpy()
+xs = lj_fz.global_features(sk_test, sk_test.pos, sk_test.cell).detach().numpy()
+y = sk_train.energy.reshape(-1).numpy()
+distances = np.linalg.norm(x[:, None] - x[None], axis=-1)
+median = float(np.median(distances[distances > 0]))
+signal = float(np.sqrt(np.mean(y**2)))
+
+
+def explicit(value):
+    return Hyperparameter(value, bounds=(value / 1e3, value * 1e3))
+
+
+fixed_rows, worst_lml, worst_prediction = [], 0.0, 0.0
+for ell_factor in (0.3, 1.0, 3.0):
+    for sigma_factor in (0.3, 1.0, 10.0):
+        ell, sigma = median * ell_factor, 1e-2 * signal * sigma_factor
+        sk_kernel = ConstantKernel(signal**2, "fixed") * SkRBF(ell, "fixed")
+        reference = GaussianProcessRegressor(
+            sk_kernel, alpha=sigma**2, optimizer=None, normalize_y=False
+        ).fit(x, y)
+        mean_ref, std_ref = reference.predict(xs, return_std=True)
+        kernel = Scale(RBF(lengthscale=explicit(ell)), scale=explicit(signal))
+        model = GPModel(lj_fz, GlobalUnits(), kernel, ZeroMean(), Noise(PerStructure(explicit(sigma))))
+        inference = ExactInference()
+        posterior = inference.fit(model, sk_train, optimize=False)
+        lml = float(inference.log_marginal_likelihood(model, sk_train))
+        lml_ref = float(reference.log_marginal_likelihood_value_)
+        prediction = posterior.predict(sk_test, forces=False)
+        d_lml = abs(lml - lml_ref) / abs(lml_ref)
+        d_mean = np.abs(prediction["energy"].numpy() - mean_ref).max() / np.std(y)
+        d_std = np.abs(prediction["energy_std"].numpy() - std_ref).max() / np.std(y)
+        worst_lml = max(worst_lml, d_lml)
+        worst_prediction = max(worst_prediction, d_mean, d_std)
+        fixed_rows.append([ell_factor, sigma_factor, f"{d_lml:.1e}", f"{d_mean:.1e}", f"{d_std:.1e}"])
+assert worst_lml <= 1e-8 and worst_prediction <= 1e-8
+table(
+    ["ℓ / median", "σ / (0.01 rms y)", "Log likelihood", "Mean", "Std"],
+    fixed_rows,
+)
+```
+
+The log marginal likelihood difference is relative; the mean and standard
+deviation differences are relative to the spread of the training energies.
+The worst is `{python} f"{max(worst_lml, worst_prediction):.0e}"`, against the
+tolerance of $10^{-8}$ that the theory post derives from the condition number.
+
+With the hyperparameters optimized from the same automatic starting point, one
+start on each side and scikit-learn's noise as a `WhiteKernel`:
+
+```{python}
+#| echo: false
+kernel = Scale(RBF())
+model = GPModel(lj_fz, GlobalUnits(), kernel, ZeroMean(), Noise(PerStructure()))
+inference = ExactInference(OptimizationSettings(restarts=0))
+inference.fit(model, sk_train, optimize=False)
+start = {"scale": kernel.scale, "lengthscale": kernel.base.lengthscale, "sigma": model.noise.energy.sigma}
+initial = {k: float(h.value) for k, h in start.items()}
+bounds = {k: tuple(float(b) for b in h.bounds) for k, h in start.items()}
+inference.fit(model, sk_train)
+lml_opt = float(inference.log_marginal_likelihood(model, sk_train))
+sk_kernel = ConstantKernel(initial["scale"] ** 2, tuple(b**2 for b in bounds["scale"])) * SkRBF(
+    initial["lengthscale"], bounds["lengthscale"]
+) + WhiteKernel(initial["sigma"] ** 2, tuple(b**2 for b in bounds["sigma"]))
+reference = GaussianProcessRegressor(sk_kernel, alpha=0.0, normalize_y=False).fit(x, y)
+fitted = reference.kernel_
+sk_optimum = {
+    "scale": math.sqrt(fitted.k1.k1.constant_value),
+    "lengthscale": float(fitted.k1.k2.length_scale),
+    "sigma": math.sqrt(fitted.k2.noise_level),
+}
+lml_sk = float(reference.log_marginal_likelihood_value_)
+optimized_rows = [
+    [name, f"{initial[name]:.4g}", f"{float(h.value):.6g}", f"{sk_optimum[name]:.6g}",
+     f"{abs(float(h.value) / sk_optimum[name] - 1):.1e}"]
+    for name, h in start.items()
+]
+worst_hyper = max(abs(float(h.value) / sk_optimum[n] - 1) for n, h in start.items())
+assert worst_hyper <= 1e-3
+assert lml_opt >= lml_sk - 1e-8 * max(1.0, abs(lml_sk))
+table(["Hyperparameter", "Start", "gpmlip", "scikit-learn", "Relative difference"], optimized_rows)
+```
+
+Both optimizers stop on a change tolerance, so their hyperparameters agree to
+about the square root of the objective's precision, here
+`{python} f"{worst_hyper:.0e}"` at worst. gpmlip's log marginal likelihood is
+`{python} f"{lml_opt:.8f}"` against scikit-learn's `{python} f"{lml_sk:.8f}"`,
+a difference of `{python} f"{abs(lml_opt - lml_sk):.0e}"`: the same optimum,
+within the tests' tolerance of $10^{-8}$ times its magnitude.
+
+## Forces are the gradient of the energy
+
+Forces and stress come from autograd through the posterior mean. The error of
+central differences against them, for one Cu–Au cell with atomic units, as a
+function of the step:
+
+```{python}
+#| echo: false
+#| fig-cap: "Largest difference between autograd forces and central finite differences of the posterior energy. The dashed line has slope 2; the dotted line is the acceptance tests' tolerance at their step of 10⁻⁵ Å."
+fd_train = cuau_cells(48, seed=1)
+fd_model = GPModel(
+    cuau_fz, AtomicUnits(),
+    SpeciesKernel(RBF(blocks=valle_oganov_blocks(cuau_fz)), cuau_fz.species),
+    CompositionMean(cuau_fz.species), Noise(PerAtom()),
+)
+fd_posterior = ExactInference().fit(fd_model, batch_of(fd_train, cuau_fz.cutoff))
+
+
+def angular_margin(atoms):
+    d = neighbor_list("d", atoms, R_ANGULAR + 1.0)
+    return float(np.min(np.abs(d - R_ANGULAR)))
+
+
+# Away from r_a by more than the largest step, so no step crosses it.
+fd_atoms = next(a for a in cuau_cells(40, seed=21, repeats=(2,)) if angular_margin(a) > 0.03)
+fd_batch = batch_of([fd_atoms], cuau_fz.cutoff)
+forces = fd_posterior.predict(fd_batch, energy_std=False)["forces"]
+pos = fd_batch.pos.detach()
+steps = np.logspace(-7, -2, 11)
+errors = []
+for h in steps:
+    fd = torch.zeros_like(pos)
+    for i in range(len(pos)):
+        for c in range(3):
+            plus, minus = pos.clone(), pos.clone()
+            plus[i, c] += h
+            minus[i, c] -= h
+            e_plus = float(fd_posterior(fd_batch, plus, fd_batch.cell))
+            e_minus = float(fd_posterior(fd_batch, minus, fd_batch.cell))
+            fd[i, c] = -(e_plus - e_minus) / (2 * h)
+    errors.append(float((fd - forces).abs().max()))
+errors = np.array(errors)
+tolerance = 1e-6 * float(forces.abs().max()) + 1e-9
+at_test = errors[np.argmin(np.abs(steps - 1e-5))]
+large = steps >= 1e-4
+assert steps[np.argmin(errors)] == 1e-4
+slope = np.polyfit(np.log(steps[large]), np.log(errors[large]), 1)[0]
+assert at_test <= tolerance
+assert abs(slope - 2) < 0.3
+
+fig, ax = plt.subplots(figsize=(5, 3.5))
+ax.loglog(steps, errors, "o-", label="finite difference error")
+ax.loglog(steps, errors[-1] * (steps / steps[-1]) ** 2, "--", color="gray", label="slope 2")
+ax.axhline(tolerance, ls=":", color="k", label="test tolerance")
+ax.set_xlabel("step (Å)")
+ax.set_ylabel("max |F_fd − F| (eV/Å)")
+ax.legend(frameon=False)
+fig.tight_layout()
+plt.show()
+```
+
+The error falls as $h^2$ (fitted slope `{python} f"{slope:.2f}"`) until
+rounding takes over below about $10^{-4}$ Å. At the tests' step it is
+`{python} f"{at_test / tolerance:.2f}"` times their tolerance. The acceptance
+tests do the same for every aggregation, for stress, for the gradient of
+$\sigma_E$ and for the force covariance.
+
+## Learning curves
+
+Each model is fitted with the default four restarts on the first $n$
+structures of one pool, and evaluated on 60 held-out structures. Cu–Au uses
+the species kernel with per-block length scales and the composition mean;
+argon uses global units with `Scale(RBF)` over the global blocks.
+
+```{python}
+#| echo: false
+def cuau_model(units):
+    kernel = SpeciesKernel(RBF(blocks=valle_oganov_blocks(cuau_fz)), cuau_fz.species)
+    return GPModel(cuau_fz, units, kernel, CompositionMean(cuau_fz.species), Noise(PerAtom()))
+
+
+def lj_model():
+    kernel = Scale(RBF(blocks=valle_oganov_blocks(lj_fz, global_=True)))
+    return GPModel(lj_fz, GlobalUnits(), kernel, noise=Noise(PerStructure()))
+
+
+def evaluate(make_model, pool, sizes, test, fz):
+    """Fit on the first n of the pool for each n; errors, calibration and the
+    hyperparameters of each fit."""
+    y = test.energy.reshape(-1)
+    per_atom = n_atoms_of(test)
+    out = []
+    for n in sizes:
+        model = make_model()
+        inference = ExactInference()
+        train = batch_of(pool[:n], fz.cutoff)
+        inference.fit(model, train, optimize=False)
+        auto = {k: h.value.detach().clone() for k, h in model.hyperparameters()}
+        start = time.perf_counter()
+        posterior = inference.fit(model, train)
+        seconds = time.perf_counter() - start
+        p = posterior.predict(test)
+        z = (y - p["energy"]) / (p["energy_std"] ** 2 + posterior.noise_variance(test)).sqrt()
+        report = posterior.report
+        out.append({
+            "n": n,
+            "units": len(posterior.support.weight),
+            "seconds": seconds,
+            "energy": float(((p["energy"] - y).abs() / per_atom).mean()),
+            "forces": float((p["forces"] - test.forces).abs().mean()),
+            "z": z.numpy(),
+            "ratios": {k: (h.value.detach() / auto[k]).numpy() for k, h in model.hyperparameters()},
+            "hits": report.starts[report.best].bound_hits,
+            "reasons": [s.reason for s in report.starts],
+        })
+    return out
+
+
+cuau_pool = cuau_cells(192, seed=1)
+cuau_test = batch_of(cuau_cells(60, seed=2), cuau_fz.cutoff)
+cuau_sizes = [12, 24, 48, 96, 192]
+curves = {
+    "species": evaluate(lambda: cuau_model(SpeciesUnits()), cuau_pool, cuau_sizes, cuau_test, cuau_fz),
+    "atomic": evaluate(lambda: cuau_model(AtomicUnits()), cuau_pool, cuau_sizes, cuau_test, cuau_fz),
+}
+lj_pool = lj_clusters(320, seed=1)
+lj_test = batch_of(lj_clusters(60, seed=2), lj_fz.cutoff)
+curves["global"] = evaluate(lj_model, lj_pool, [10, 20, 40, 80, 160, 320], lj_test, lj_fz)
+
+cuau_spread = float((cuau_test.energy.reshape(-1) / n_atoms_of(cuau_test)).std())
+cuau_force_scale = float(cuau_test.forces.abs().mean())
+lj_spread = float((lj_test.energy.reshape(-1) / n_atoms_of(lj_test)).std())
+lj_force_scale = float(lj_test.forces.abs().mean())
+
+for kind in ("species", "atomic"):
+    first, last = curves[kind][0], curves[kind][-1]
+    assert last["energy"] < 0.1 * first["energy"]
+    assert last["forces"] < 0.1 * first["forces"]
+lj_first, lj_last, lj_before = curves["global"][0], curves["global"][-1], curves["global"][-2]
+assert lj_last["energy"] < lj_first["energy"] and lj_last["forces"] < lj_first["forces"]
+assert abs(lj_last["energy"] / lj_before["energy"] - 1) < 0.1
+species_last, atomic_last = curves["species"][-1], curves["atomic"][-1]
+atomic_gain = 1 - atomic_last["energy"] / species_last["energy"]
+atomic_force_gain = 1 - atomic_last["forces"] / species_last["forces"]
+assert 0.2 < atomic_gain < 0.4 and 0.2 < atomic_force_gain < 0.4
+close_until = [
+    abs(a["energy"] / s["energy"] - 1) < 0.1
+    for s, a in zip(curves["species"][:-1], curves["atomic"][:-1])
+]
+assert all(close_until)
+at_12 = [curves[k][0]["forces"] / cuau_force_scale for k in ("species", "atomic")]
+at_24 = [curves[k][1]["forces"] / cuau_force_scale for k in ("species", "atomic")]
+assert all(v > 0.95 for v in at_12) and all(0.85 < v < 0.95 for v in at_24)
+assert all(r != "failed" for c in curves.values() for row in c for r in row["reasons"])
+```
+
+```{python}
+#| echo: false
+#| fig-cap: "Mean absolute errors on held-out structures against the number of training structures. Left: energy per atom; right: force components. The dotted lines are the spread of the test set (standard deviation of the energy per atom, mean |force component|), what predicting a constant would give."
+fig, axes = plt.subplots(1, 2, figsize=(8, 3.5))
+styles = {"species": "o-", "atomic": "s-", "global": "^-"}
+labels = {"species": "Cu–Au, species units", "atomic": "Cu–Au, atomic units", "global": "Ar clusters, global units"}
+for kind, rows in curves.items():
+    n = [r["n"] for r in rows]
+    axes[0].loglog(n, [1e3 * r["energy"] for r in rows], styles[kind], label=labels[kind])
+    axes[1].loglog(n, [r["forces"] for r in rows], styles[kind], label=labels[kind])
+for ax, scales in ((axes[0], (1e3 * cuau_spread, 1e3 * lj_spread)), (axes[1], (cuau_force_scale, lj_force_scale))):
+    for value, color in zip(scales, ("C0", "C2")):
+        ax.axhline(value, ls=":", color=color, lw=1)
+axes[0].set_ylabel("energy MAE (meV/atom)")
+axes[1].set_ylabel("force MAE (eV/Å)")
+for ax in axes:
+    ax.set_xlabel("training structures")
+axes[1].legend(frameon=False, fontsize=8)
+fig.tight_layout()
+plt.show()
+```
+
+```{python}
+#| echo: false
+rows = []
+for kind, c in curves.items():
+    for r in c:
+        rows.append([labels[kind], r["n"], r["units"], f"{1e3 * r['energy']:.2f}", f"{r['forces']:.4f}", f"{r['seconds']:.1f}"])
+table(["Model", "Structures", "Units", "Energy MAE (meV/atom)", "Force MAE (eV/Å)", "Fit (s)"], rows)
+```
+
+With 12 Cu–Au cells the force error equals the mean force component, and with
+24 it is still about 90 % of it: the model has learned almost nothing about
+forces yet, and its energy error is close to the spread of the test energies.
+From there both aggregations learn steadily: from 12 to 192 structures the
+energy error falls by a factor of
+`{python} f"{curves['atomic'][0]['energy'] / curves['atomic'][-1]['energy']:.0f}"`
+(atomic units) and the force error by
+`{python} f"{curves['atomic'][0]['forces'] / curves['atomic'][-1]['forces']:.0f}"`,
+to `{python} f"{1e3 * curves['atomic'][-1]['energy']:.1f}"` meV/atom and
+`{python} f"{curves['atomic'][-1]['forces']:.3f}"` eV/Å, from energies alone.
+Species and atomic units agree to within 10 % up to 96 structures. At 192,
+atomic units are better by `{python} f"{100 * atomic_gain:.0f}"` % in energy and
+`{python} f"{100 * atomic_force_gain:.0f}"` % in forces, with
+`{python} f"{atomic_last['units'] / species_last['units']:.1f}"` times as many
+units and a fit `{python} f"{atomic_last['seconds'] / species_last['seconds']:.0f}"`
+times as long.
+
+For the argon clusters with global units the errors fall only modestly, the
+energy error by a factor of
+`{python} f"{lj_first['energy'] / lj_last['energy']:.1f}"` and the force error
+by `{python} f"{lj_first['forces'] / lj_last['forces']:.1f}"` from 10 to 320
+clusters, and then level off: the energy error at 320 clusters is within 10 % of
+that at 160, at
+`{python} f"{100 * lj_last['energy'] / lj_spread:.0f}"` % of the spread of the
+test energies. More data of the same kind no longer helps. The likely limit is the global
+fingerprint rather than the GP: it describes a cluster by its distance and
+angle distributions, which need not determine the structure. This document does
+not test that explanation.
+
+## Calibration of the energy uncertainty
+
+If the GP is calibrated, $z = (y - \bar{E}) / \sqrt{\sigma_E^2 + \sigma^2
+\nu(N)}$ on held-out structures is a standard normal variable: standard
+deviation 1, 68 % within $\pm 1$, 95 % within $\pm 2$. The predictive variance
+adds the observation noise to the latent `energy_std`, through
+`noise_variance`.
+
+```{python}
+#| echo: false
+rows = []
+for kind, c in curves.items():
+    for r in (c[0], c[-1]):
+        z = r["z"]
+        rows.append([labels[kind], r["n"], f"{z.std():.2f}", f"{np.mean(np.abs(z) < 1):.2f}", f"{np.mean(np.abs(z) < 2):.2f}"])
+table(["Model", "Structures", "std(z)", "Within ±1", "Within ±2"], rows)
+```
+
+```{python}
+#| echo: false
+z_small = {k: float(c[0]["z"].std()) for k, c in curves.items()}
+z_large = {k: float(c[-1]["z"].std()) for k, c in curves.items()}
+assert all(0.75 <= v <= 1.3 for v in z_large.values())
+assert all(z_small[k] > z_large[k] for k in ("species", "atomic"))
+```
+
+```{python}
+#| echo: false
+#| fig-cap: "Distribution of z on the 60 held-out Cu–Au cells for atomic units with 192 training structures, against the standard normal."
+fig, ax = plt.subplots(figsize=(5, 3.2))
+z = curves["atomic"][-1]["z"]
+ax.hist(z, bins=np.linspace(-4, 4, 17), density=True, alpha=0.6)
+grid = np.linspace(-4, 4, 200)
+ax.plot(grid, np.exp(-grid**2 / 2) / np.sqrt(2 * np.pi), "k")
+ax.set_xlabel("z")
+ax.set_ylabel("density")
+fig.tight_layout()
+plt.show()
+```
+
+With the largest training sets the standard deviation of $z$ lies between
+`{python} f"{min(z_large.values()):.2f}"` and
+`{python} f"{max(z_large.values()):.2f}"`: the uncertainty is of the right size
+to within about 25 %, in both directions. With the smallest
+Cu–Au sets it is `{python} f"{min(z_small['species'], z_small['atomic']):.1f}"`
+to `{python} f"{max(z_small['species'], z_small['atomic']):.1f}"`: hyperparameters
+fitted to a dozen structures understate the errors by about a factor of two.
+Sixty test structures estimate a standard deviation to about 10 %, so
+differences smaller than that mean nothing.
+
+## Optimized hyperparameters
+
+The automatic initial values are heuristics ([theory
+post](../theory/02_exact_gp_energies.qmd#hyperparameters)), with bounds a
+factor of 100 on either side (the noise: $10^{-3}$ below). The optimized value
+divided by the auto value, for the largest training sets, and the
+hyperparameters the optimization report lists at a bound:
+
+```{python}
+#| echo: false
+rows = []
+for kind, c in curves.items():
+    r = c[-1]
+    for name, ratio in r["ratios"].items():
+        values = ", ".join(f"{v:.3g}" for v in np.atleast_1d(ratio))
+        rows.append([labels[kind], name, values, "yes" if name in r["hits"] else ""])
+table(["Model", "Hyperparameter", "Optimized / auto", "At a bound"], rows)
+```
+
+```{python}
+#| echo: false
+noise_ratios = {k: float(np.atleast_1d(c[-1]["ratios"]["noise.energy.sigma"])[0]) for k, c in curves.items()}
+species_hits = curves["species"][-1]["hits"]
+atomic_ell = np.atleast_1d(curves["atomic"][-1]["ratios"]["kernel.base.lengthscale"])
+assert "kernel.scale" in species_hits
+assert np.isclose(np.atleast_1d(curves["species"][-1]["ratios"]["kernel.scale"]).max(), 100.0, rtol=1e-2)
+assert "kernel.base.lengthscale" in curves["atomic"][-1]["hits"]
+assert "kernel.base.lengthscale" in curves["global"][-1]["hits"]
+all_ell = np.concatenate([np.atleast_1d(c[-1]["ratios"]["kernel.base.lengthscale"]) for c in curves.values()])
+assert all_ell.min() > 10 and all_ell.max() <= 100 * (1 + 1e-9)
+assert np.isclose(atomic_ell.max(), 100.0, rtol=1e-2)
+assert all(v > 1e-2 for v in noise_ratios.values())
+```
+
+Three things stand out.
+
+- **Length scales grow well beyond the median distance**, by factors between
+  10 and 100. For atomic units and for the global units some blocks reach
+  the upper bound, 100 times the median distance, which switches them off: the
+  energy no longer depends on those features. The theory post anticipated this (decision 25), and the
+  report lists them as bound hits.
+- **For species units a signal scale reaches its upper bound.** The largest
+  optimized scale is 100 times its auto value. Long length scales and large
+  amplitudes trade off: a squared exponential far wider than the data is
+  nearly a low-order polynomial, whose amplitude is set by $a^2/\ell^2$, so
+  the likelihood rises slowly along a ridge on which both grow. The bound
+  stops it there. The heuristic $a = \operatorname{std}(\mathbf{r}) /
+  \sqrt{\operatorname{mean}_s \sum_u w_u^2}$ assumes uncorrelated units, which
+  is far from what the fit finds.
+- **The noise does not go to its floor.** The training energies are
+  noise-free, yet the optimized $\sigma$ is
+  `{python} f"{min(noise_ratios.values()):.2f}"` to
+  `{python} f"{max(noise_ratios.values()):.2f}"` times its auto value, far
+  above the lower bound of $10^{-3}$. The model attributes part of the data to
+  noise because it cannot represent it exactly: the noise absorbs model error,
+  not reference error. The theory post expected the floor on noise-free data;
+  with these features it is not reached.
+
+## Cost of the force covariance
+
+`energy_std_gradient` costs one backward pass; `forces_covariance` costs about
+$3N$, one per local atom index and component. Times for one Cu–Au cell of $N$
+atoms, atomic units, with a model trained on 48 cells (best of three):
+
+```{python}
+#| echo: false
+def best_time(f, repeats=3):
+    best = math.inf
+    for _ in range(repeats):
+        start = time.perf_counter()
+        f()
+        best = min(best, time.perf_counter() - start)
+    return best
+
+
+cost_rows, ratios, sizes = [], [], []
+for repeat in (1, 2, 4, 8):
+    atoms = cuau_cells(1, seed=7, repeats=(repeat,))
+    batch = batch_of(atoms, cuau_fz.cutoff)
+    t_energy = best_time(lambda: fd_posterior.predict(batch))
+    t_gradient = best_time(lambda: fd_posterior.predict(batch, forces=False, energy_std=False, energy_std_gradient=True))
+    t_covariance = best_time(lambda: fd_posterior.predict(batch, forces=False, energy_std=False, forces_covariance=True))
+    sizes.append(4 * repeat)
+    ratios.append(t_covariance / t_gradient)
+    cost_rows.append([4 * repeat, f"{1e3 * t_energy:.1f}", f"{1e3 * t_gradient:.1f}", f"{1e3 * t_covariance:.0f}", f"{t_covariance / t_gradient:.0f}"])
+assert ratios[-1] > 3 * ratios[0]
+table(["Atoms", "Energy, forces, σ_E (ms)", "energy_std_gradient (ms)", "forces_covariance (ms)", "Ratio"], cost_rows)
+```
+
+The ratio grows with $N$, from `{python} f"{ratios[0]:.0f}"` at
+`{python} sizes[0]` atoms to `{python} f"{ratios[-1]:.0f}"` at
+`{python} sizes[-1]`, as the $3N$ backward passes predict. For a relaxation
+with a lower confidence bound, where `energy_std_gradient` is needed at every
+step, that is the reason it is a separate switch from the force covariance.
+
+## Interpretation
+
+The milestone 2 GP is the model the theory post describes, and it behaves as a
+GP on energies should:
+
+- It agrees with scikit-learn to
+  `{python} f"{max(worst_lml, worst_prediction):.0e}"` at fixed hyperparameters,
+  and reaches the same optimum when it optimizes them.
+- Its forces are the gradient of its energy, with the expected $h^2$
+  convergence of finite differences.
+- It learns Cu–Au from energies alone, to
+  `{python} f"{1e3 * curves['atomic'][-1]['energy']:.1f}"` meV/atom and
+  `{python} f"{curves['atomic'][-1]['forces']:.3f}"` eV/Å with 192 cells.
+  Species and atomic units agree up to 96 cells; at 192, atomic units are
+  better by about 30 %, at several times the cost. For argon clusters,
+  global units level
+  off at a few percent of the spread of the energies, probably a limit of the
+  global fingerprint.
+- Its energy uncertainty is calibrated to within about 25 % once the
+  training set is not tiny, and too small by about a factor of two when it is.
+
+Two observations correct expectations of the theory post:
+
+- On noise-free data the optimized noise does not reach its lower bound; it
+  absorbs model error. The lower bound is still the regularization floor, but
+  for these features it is not the active one.
+- The auto signal scale is far too small when length scales grow: for species
+  units a signal scale ends at its upper bound. Predictions are good there, so
+  this is a matter of the search box, not of correctness. Whether to widen the
+  auto bounds of the signal scale, or tie them to the length scales, is a
+  decision for a later milestone.
