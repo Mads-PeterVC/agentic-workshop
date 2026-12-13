@@ -194,11 +194,13 @@ def test_auto_rules(kind: str) -> None:
     sum_w2 = torch.zeros(n, dtype=torch.float64).index_add(0, graph, w**2)
     std = float(np.std(r.numpy()))
 
-    ell = torch.tensor([median_distance(x[:, b]) for b in blocks])
+    ell = torch.tensor([median_distance(x[:, b]) for b in blocks], dtype=torch.float64)
     check_hyperparameter(rbf.lengthscale, ell, 1e-2, 1e2)
-    a = torch.tensor(std / math.sqrt(float(sum_w2.mean())))
+    a = torch.tensor(std / math.sqrt(float(sum_w2.mean())), dtype=torch.float64)
     check_hyperparameter(kernel.scale, a, 1e-2, 1e2)
-    sigma = torch.tensor(1e-2 * std / math.sqrt(float(n_atoms(train).mean())))
+    sigma = torch.tensor(
+        1e-2 * std / math.sqrt(float(n_atoms(train).mean())), dtype=torch.float64
+    )
     check_hyperparameter(noise.sigma, sigma, 1e-3, 1e2)
 
 
@@ -214,9 +216,18 @@ def test_auto_rules_global() -> None:
     std = float(np.std(r.numpy()))
     rbf = kernel.base
     assert isinstance(rbf, RBF)
-    check_hyperparameter(rbf.lengthscale, torch.tensor([median_distance(x)]), 1e-2, 1e2)
-    check_hyperparameter(kernel.scale, torch.tensor(std), 1e-2, 1e2)
-    check_hyperparameter(noise.sigma, torch.tensor(1e-2 * std), 1e-3, 1e2)
+    check_hyperparameter(
+        rbf.lengthscale,
+        torch.tensor([median_distance(x)], dtype=torch.float64),
+        1e-2,
+        1e2,
+    )
+    check_hyperparameter(
+        kernel.scale, torch.tensor(std, dtype=torch.float64), 1e-2, 1e2
+    )
+    check_hyperparameter(
+        noise.sigma, torch.tensor(1e-2 * std, dtype=torch.float64), 1e-3, 1e2
+    )
 
 
 def test_block_without_distances_is_fixed_with_warning() -> None:
@@ -275,8 +286,12 @@ def test_auto_bounds_follow_the_data() -> None:
 
     x_small = reference_units("atomic", fz, small)[0].detach()
     x_large = reference_units("atomic", fz, large)[0].detach()
-    ell_small = torch.tensor([median_distance(x_small[:, b]) for b in blocks])
-    ell_large = torch.tensor([median_distance(x_large[:, b]) for b in blocks])
+    ell_small = torch.tensor(
+        [median_distance(x_small[:, b]) for b in blocks], dtype=torch.float64
+    )
+    ell_large = torch.tensor(
+        [median_distance(x_large[:, b]) for b in blocks], dtype=torch.float64
+    )
     assert relative_error(ell_small, ell_large) > 1e-6  # the rule's result moves
     lo, hi = rbf.lengthscale.bounds
     assert relative_error(lo, ell_large / 100) <= RTOL_AUTO

@@ -126,6 +126,7 @@ def test_failed_start_is_reported_and_not_kept(train: Batch) -> None:
 
 
 def test_every_start_failing_raises(train: Batch) -> None:
-    model = lj_model(Scale(RBF()) * Fragile(threshold=0.1))
+    # The threshold is t's lower bound: every value t can take fails.
+    model = lj_model(Scale(RBF()) * Fragile(threshold=1e-2))
     with pytest.raises(RuntimeError):
         ExactInference(OptimizationSettings(restarts=2)).fit(model, train)

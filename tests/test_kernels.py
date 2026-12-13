@@ -178,7 +178,9 @@ def test_isotropic_rbf_and_centring() -> None:
     z = torch.zeros(len(x), dtype=torch.int64)
     ell = float(torch.pdist(x).median())
     kernel = RBF(lengthscale=explicit(ell))
-    direct = direct_rbf([slice(0, x.shape[1])], torch.tensor([ell]))
+    direct = direct_rbf(
+        [slice(0, x.shape[1])], torch.tensor([ell], dtype=torch.float64)
+    )
     check_values(kernel, direct, x, z)
     check_psd(kernel, x, z)
     check_mixed(kernel, direct, x, z)
