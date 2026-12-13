@@ -178,7 +178,7 @@ class ValleOganov:
     @property
     def global_fixed_size(self) -> bool:
         """True: the global fingerprint scales with N and with the volume."""
-        raise NotImplementedError
+        return True
 
     @property
     def n_radial_bins(self) -> int:
