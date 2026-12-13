@@ -60,6 +60,13 @@ class GlobalFeaturizer(Featurizer, Protocol):
         """Length of the global feature vectors."""
         ...
 
+    @property
+    def global_fixed_size(self) -> bool:
+        """Whether global features are comparable only across structures with
+        the same number of atoms and, for structures not periodic in all three
+        directions, the same cell volume."""
+        ...
+
     def global_features(
         self, batch: Batch, pos: torch.Tensor, cell: torch.Tensor
     ) -> torch.Tensor:
@@ -167,6 +174,11 @@ class ValleOganov:
     @property
     def dim_global(self) -> int:
         return self._dim_global
+
+    @property
+    def global_fixed_size(self) -> bool:
+        """True: the global fingerprint scales with N and with the volume."""
+        raise NotImplementedError
 
     @property
     def n_radial_bins(self) -> int:
