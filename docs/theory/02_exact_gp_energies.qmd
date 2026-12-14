@@ -312,15 +312,17 @@ kernels and noise models accepts `"auto"` (the default) for its initial value
 and bounds. Auto **bounds** are derived again at every fit, from the current
 training data. Auto **initial values** are derived at the first fit; later
 fits start from the current values, with $\log\theta$ moved to at least
-$10^{-3}$ inside the new bounds if needed. Explicit values and bounds are
-never changed. The rules, with $\mathbf{r}$ the residuals after the mean:
+$10^{-3}$ inside the new bounds if needed. Explicit bounds are retained.
+The rules use $\mathbf{r}$, the residuals after the mean:
 
 - length scale of block $b$: $\ell_b$ = median of the non-zero pairwise
   distances $\lVert \bar{\mathbf{x}}_{S_b} - \bar{\mathbf{x}}'_{S_b}\rVert$
   over at most 1000 training units drawn with a fixed seed; bounds
   $[\ell_b / 100,\; 100\,\ell_b]$. A block with no non-zero distance (for
-  example the blocks of a species absent from the training data) gets
-  $\ell_b = 1$, fixed, with a warning;
+  example the blocks of a species absent from the training data) is held
+  fixed, with a warning. The automatic fallback is $\ell_b = 1$ when
+  the bounds permit it. An explicit length scale or a user-fixed value
+  is retained;
 - signal scale: $a = \operatorname{std}(\mathbf{r}) / \sqrt{\operatorname{mean}_s
   \sum_{u \in s} w_u^2}$, the scale at which uncorrelated units reproduce the
   spread of the residuals; bounds $[a/100,\; 100\,a]$; for `SpeciesKernel`
@@ -332,6 +334,9 @@ never changed. The rules, with $\mathbf{r}$ the residuals after the mean:
 These are heuristics for the starting point and the search box. The review
 found optimized values 4 to 37 times the auto values, and block length
 scales at their upper bound, which switches an irrelevant block off.
+If the residuals are constant, the signal and energy-noise initializers
+use a residual scale of 1 eV in the formulas above to give positive
+initialization bounds.
 
 ## Means
 
@@ -447,13 +452,11 @@ arithmetic.
 
 ### `ExactPosterior`
 
-`fit` returns an immutable object holding
+`fit` returns a snapshot holding
 
-- frozen deep copies of the kernel, the mean and the noise (hyperparameters
-  with `requires_grad=False`), and the featurizer and aggregation by
-  reference: they have no trainable parameters in milestone 2, and copying a
-  large pretrained GNN (milestone 5) at every refit would be wasteful;
-- the training batch, $L$ and $\boldsymbol{\alpha}$;
+- deep copies of the featurizer, aggregation, kernel, mean, and noise,
+  with copied module parameters frozen;
+- $L$, $\boldsymbol{\alpha}$, and the optional training mean basis;
 - the **support**: the units the predictions are expanded over (here the
   training units) and their **coefficients** $\boldsymbol{\beta}_U =
   W^\top \boldsymbol{\alpha}$. Milestone 3 adds derivative coefficients,
@@ -461,10 +464,10 @@ arithmetic.
   is shared;
 - for global units, the training $N$ and $V$.
 
-Changing the `GPModel` afterwards does not change the posterior. A posterior
-can be rebuilt deterministically from the model's configuration, its raw
-hyperparameters and the training batch; that is the route to persistence
-when it is needed, not pickling modules.
+Changing the `GPModel` afterwards does not change the posterior. For
+built-in components, recreate a model with the same configuration, load its
+fitted `state_dict`, and condition it again on the original training batch
+with `optimize=False` to rebuild the posterior.
 
 For test structures $*$ with units $U_*$, the posterior mean of the energies
 is
@@ -902,10 +905,10 @@ review.
 18. **The energy cross-covariance as the primitive** (C1), and **per-atom
     $3 \times 3$ force covariances** (C6). Every uncertainty is derived from
     it generically, for the prior and every posterior type.
-19. **Lean posterior** (C3, C9). Kernel, mean and noise are copied, featurizer
-    and aggregation held by reference; optimizers iterate
+19. **Lean posterior** (C3, C9). Optimizers iterate
     `model.hyperparameters()`; the solution is stored as support units and
-    coefficients.
+    coefficients. The stabilization pass also snapshots the featurizer and
+    aggregation so that predictions stay consistent with the stored support.
 20. **Low-rank mean covariance and keyed noise** (C4, C5). `basis` and
     `basis_covariance`; `Noise(energy=...)`.
 21. **Comparability declared by the featurizer; optional centring** (C7, C8).

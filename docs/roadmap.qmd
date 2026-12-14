@@ -53,31 +53,47 @@ descriptor; forces equal −∇E by finite differences.
 
 ### 3. Exact GP, force training
 
-Force observations in the exact GP; the force–force covariance needs second
-derivatives (double backward). The small-data reference rung.
+Use the [shared observation layout](theory/03_exact_gp_forces.qmd) for
+energies and forces. The exact force–force covariance is a mixed derivative
+with respect to two independent geometries. This is the small-data reference
+for the sparse methods.
 
-*Validation:* recovers a known analytic potential (e.g. Lennard-Jones
-clusters) better with forces than without.
+*Validation:* compare selected covariance blocks against a dense reference
+using energy-only, force-only, and partially masked structures. Compare
+held-out predictions on a known analytic potential with and without force
+training.
 
 ### 4. Projected process
 
-Energy and force observations against inducing atomic environments; only
-first derivatives are needed. Streamed accumulation of `Φᵀ Σ⁻¹ Φ`,
-`Φᵀ Σ⁻¹ y` and `yᵀ Σ⁻¹ y` over minibatches; the marginal likelihood from these
-in O(n m²) time and O(m²) memory; inducing-point selection (random, CUR);
-projected-process variance. MPtrj loading; Valle–Oganov features only on
-subsets with few elements, since they do not scale to MPtrj's 89.
+Use a replayable batch source for mean fitting, bounded initialization
+statistics, inducing-point selection (random, CUR), and projected fitting.
+Energy and force rows against inducing atomic environments require first
+geometry derivatives. Stream `Φᵀ Σ⁻¹ Φ`, `Φᵀ Σ⁻¹ y`, and `yᵀ Σ⁻¹ y`.
+The accumulation takes O(n m²) time and O(m²) persistent storage, where
+`n` counts observed scalar rows and `m` counts inducing variables and mean
+basis columns. Peak memory also includes the largest derivative minibatch.
+Refresh the statistics when the design matrix or relative observation
+weights change. Specify how gradients are accumulated or recomputed
+without retaining all minibatch graphs. Load MPtrj and use Valle–Oganov
+features on subsets with few elements.
 
-*Validation:* equals the exact GP when the inducing points are all training
-environments; streamed and dense marginal likelihoods agree; first MPtrj
-learning curves.
+*Validation:* streamed and dense objectives agree. If the inducing
+variables span the training observations, predictive means and covariances
+agree with the exact GP on unseen structures when prediction retains the
+conditional prior residual and includes the mean-basis covariance. Check
+peak memory over a full training step as the dataset grows with the
+minibatch and inducing counts fixed. Report initial MPtrj learning curves.
 
 ### 5. Frozen GNN features
 
-quail representations (pretrained MACE and ORB) as featurizers behind an
-optional adapter.
+Use quail representations (pretrained MACE and ORB) behind an optional
+adapter. Use deterministic embeddings for fitting and prediction, and
+differentiate through the supplied positions and cell with the weights frozen.
 
-*Validation:* accuracy against Valle–Oganov features on the same data.
+*Validation:* check force and stress derivatives by finite differences.
+Compare accuracy with Valle–Oganov on the same structures, using a benchmark
+held out from the selected feature model's pretraining. Use MPtrj for scale
+measurements, including when a feature model was pretrained on it.
 
 ### 6. Variational GP (SVGP)
 
@@ -85,12 +101,18 @@ Minibatched stochastic variational inference with structure-level energy and
 force observations. Starts with a spike comparing GPyTorch's variational
 machinery against a plain-torch implementation.
 
-*Validation:* agrees with the projected process at mid size; benchmark on
-100k+ MPtrj structures.
+*Validation:* with fixed kernel, noise, and inducing locations, compare
+the minibatch bound and predictive moments with a small dense variational
+reference. Check the residual covariance term in the bound and average
+minibatch estimates using the chosen structure-sampling weights. Compare
+accuracy and calibration with the projected process and benchmark throughput
+on 100k+ MPtrj structures.
 
 ### 7. Joint GNN and GP training
 
 The GNN trained through the GP objective, as an option next to frozen features.
+Decide whether inducing variables are free feature-space coordinates or
+embeddings of reference environments that are recomputed as the GNN changes.
 Watch for the overfitting and feature collapse known from deep kernel learning
 (Ober, Rasmussen & van der Wilk, 2021).
 
