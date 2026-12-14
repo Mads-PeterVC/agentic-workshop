@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import math
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Literal
 
@@ -15,15 +16,20 @@ import torch
 from torch_geometric.data import Batch
 
 from gpmlip import uncertainty
-from gpmlip._covariance import prior_cross_covariance, segment_rows
-from gpmlip._observations import EnergyObservations, atom_counts
+from gpmlip._covariance import (
+    observation_cross_covariance,
+    prior_cross_covariance,
+    segment_rows,
+    weighted_cross,
+)
+from gpmlip._observations import Observations, atom_counts
 from gpmlip.derivatives import energy_and_derivatives
 from gpmlip.featurizers import Featurizer, GlobalFeaturizer
 from gpmlip.hyperparameters import Hyperparameter
 from gpmlip.kernels import Kernel
-from gpmlip.means import Mean
+from gpmlip.means import CompositionMean, Mean
 from gpmlip.model import GPModel
-from gpmlip.noise import Noise
+from gpmlip.noise import ForceNoise, Noise
 from gpmlip.units import Aggregation, GlobalUnits, Units
 
 StopReason = Literal["converged", "max_iter", "failed"]
@@ -141,12 +147,12 @@ class GlobalDomain:
 class TrainingData:
     """The labelled training structures, their units and labels, computed once."""
 
-    observations: EnergyObservations
+    observations: Observations
     units: Units
 
 
 def _training_data(model: GPModel, train: Batch) -> TrainingData:
-    observations = EnergyObservations.from_batch(train, minimum=2)
+    observations = Observations.from_batch(train)
     batch = observations.batch
     if _fixed_size(model.featurizer, model.units):
         GlobalDomain.of(batch)
@@ -160,7 +166,9 @@ def _training_data(model: GPModel, train: Batch) -> TrainingData:
 
 def _describe(model: GPModel) -> str:
     return ", ".join(
-        f"{name}={h.value.detach().tolist()}" for name, h in model.hyperparameters()
+        f"{name}={h.value.detach().tolist()}"
+        for name, h in model.hyperparameters()
+        if h.resolved
     )
 
 
@@ -186,9 +194,12 @@ class Solution:
 def _solve(model: GPModel, data: TrainingData) -> Solution:
     observations = data.observations
     batch = observations.batch
-    k = prior_cross_covariance(
-        model.kernel, model.mean, data.units, data.units, batch, batch
-    )
+    if len(observations.force_columns):
+        k = observation_cross_covariance(model, observations, observations)
+    else:
+        k = prior_cross_covariance(
+            model.kernel, model.mean, data.units, data.units, batch, batch
+        )
     k = k + torch.diag(observations.noise_variance(model.noise))
     r = observations.residuals(model.mean)
     factor = _cholesky(k, model)
@@ -206,8 +217,23 @@ def _log_marginal_likelihood(model: GPModel, data: TrainingData) -> torch.Tensor
     )
 
 
-def _check_resolved(model: GPModel) -> None:
-    pending = [name for name, h in model.hyperparameters() if not h.resolved]
+def _active_hyperparameters(
+    model: GPModel, data: TrainingData
+) -> Iterator[tuple[str, Hyperparameter]]:
+    for name, h in model.hyperparameters():
+        if name.startswith("noise.energy.") and not data.observations.n_energies:
+            continue
+        if name.startswith("noise.force.") and not len(data.observations.force_columns):
+            continue
+        yield name, h
+
+
+def _check_resolved(model: GPModel, data: TrainingData) -> None:
+    if len(data.observations.force_columns) and model.noise.force is None:
+        raise RuntimeError("force noise is not resolved: fit the model first")
+    pending = [
+        name for name, h in _active_hyperparameters(model, data) if not h.resolved
+    ]
     if pending:
         raise RuntimeError(
             f"hyperparameters {pending} are not resolved: fit the model first"
@@ -217,17 +243,22 @@ def _check_resolved(model: GPModel) -> None:
 # --- Optimization ---------------------------------------------------------------
 
 
-def _values(model: GPModel) -> dict[str, torch.Tensor]:
-    return {name: h.value.detach().clone() for name, h in model.hyperparameters()}
+def _values(model: GPModel, data: TrainingData) -> dict[str, torch.Tensor]:
+    return {
+        name: h.value.detach().clone()
+        for name, h in _active_hyperparameters(model, data)
+    }
 
 
-def _raws(model: GPModel) -> dict[str, torch.Tensor]:
-    return {name: h.raw.detach().clone() for name, h in model.hyperparameters()}
+def _raws(model: GPModel, data: TrainingData) -> dict[str, torch.Tensor]:
+    return {
+        name: h.raw.detach().clone() for name, h in _active_hyperparameters(model, data)
+    }
 
 
-def _bound_hits(model: GPModel) -> tuple[str, ...]:
+def _bound_hits(model: GPModel, data: TrainingData) -> tuple[str, ...]:
     hits = []
-    for name, h in model.hyperparameters():
+    for name, h in _active_hyperparameters(model, data):
         log_theta = h.value.detach().log()
         lo, hi = (b.log() for b in h.bounds)
         near = ((log_theta - lo) <= BOUND_HIT) | ((hi - log_theta) <= BOUND_HIT)
@@ -236,15 +267,17 @@ def _bound_hits(model: GPModel) -> tuple[str, ...]:
     return tuple(hits)
 
 
-def _free(model: GPModel) -> list[Hyperparameter]:
-    return [h for _, h in model.hyperparameters() if not bool(h.fixed.all())]
+def _free(model: GPModel, data: TrainingData) -> list[Hyperparameter]:
+    return [
+        h for _, h in _active_hyperparameters(model, data) if not bool(h.fixed.all())
+    ]
 
 
 def _run_start(
     model: GPModel, data: TrainingData, settings: OptimizationSettings
 ) -> tuple[float, int, StopReason]:
     """One L-BFGS run from the current hyperparameters, in place."""
-    free = _free(model)
+    free = _free(model, data)
     raws = [h.raw for h in free]
     n = len(data.observations.targets)
     if not raws:
@@ -293,7 +326,7 @@ def _optimize(
     model: GPModel, data: TrainingData, settings: OptimizationSettings
 ) -> OptimizationReport:
     generator = torch.Generator().manual_seed(settings.seed)
-    hyperparameters = list(model.hyperparameters())
+    hyperparameters = list(_active_hyperparameters(model, data))
     starts: list[StartReport] = []
     raws: list[dict[str, torch.Tensor]] = []
     for start in range(1 + settings.restarts):
@@ -301,17 +334,17 @@ def _optimize(
             for _, h in hyperparameters:
                 draw = torch.rand(h.raw.shape, generator=generator, dtype=torch.float64)
                 h.set_raw_from_unit(draw, ~h.fixed)
-        initial = _values(model)
+        initial = _values(model, data)
         lml, iterations, reason = _run_start(model, data, settings)
-        raws.append(_raws(model))
+        raws.append(_raws(model, data))
         starts.append(
             StartReport(
                 initial=initial,
-                final=_values(model),
+                final=_values(model, data),
                 log_marginal_likelihood=lml,
                 iterations=iterations,
                 reason=reason,
-                bound_hits=() if reason == "failed" else _bound_hits(model),
+                bound_hits=() if reason == "failed" else _bound_hits(model, data),
             )
         )
     best = max(range(len(starts)), key=lambda k: starts[k].log_marginal_likelihood)
@@ -330,7 +363,7 @@ def _optimize(
 
 
 class ExactInference:
-    """Exact GP inference on energy observations."""
+    """Exact GP inference on labelled energies and forces."""
 
     def __init__(self, settings: OptimizationSettings | None = None) -> None:
         self.settings = OptimizationSettings() if settings is None else settings
@@ -340,8 +373,9 @@ class ExactInference:
         differentiable in their raw parameters. The mean must be fitted and the
         hyperparameters resolved (by an earlier `fit`), else RuntimeError.
         RuntimeError if the Cholesky factorization fails."""
-        _check_resolved(model)
-        return _log_marginal_likelihood(model, _training_data(model, train))
+        data = _training_data(model, train)
+        _check_resolved(model, data)
+        return _log_marginal_likelihood(model, data)
 
     def fit(
         self, model: GPModel, train: Batch, optimize: bool = True
@@ -353,18 +387,32 @@ class ExactInference:
         the optimizer fails."""
         data = _training_data(model, train)
         observations = data.observations
-        model.mean.fit(observations.batch)
+        n_energies = observations.n_energies
+        if n_energies:
+            model.mean.fit(observations.energy_batch())
+        elif isinstance(model.mean, CompositionMean):
+            raise ValueError("force-only training needs a mean such as ZeroMean")
         with torch.no_grad():
             residuals = observations.residuals(model.mean)
-        model.kernel.resolve_auto(data.units, residuals)
-        model.noise.energy.resolve_auto(residuals, observations.n_atoms)
-        _check_resolved(model)
+        # With force-only data, use the spread over a 1 Å reference length as
+        # an energy-scale initialization heuristic. The likelihood uses forces.
+        energy_scale = residuals[:n_energies] if n_energies else residuals
+        model.kernel.resolve_auto(data.units, energy_scale)
+        if n_energies:
+            model.noise.energy.resolve_auto(
+                residuals[:n_energies], observations.n_atoms
+            )
+        if len(observations.force_columns):
+            if model.noise.force is None:
+                model.noise.force = ForceNoise()
+            model.noise.force.resolve_auto(residuals[n_energies:])
+        _check_resolved(model, data)
         report = _optimize(model, data, self.settings) if optimize else None
         return ExactPosterior(model, data, report)
 
 
 class ExactPosterior:
-    """The exact GP conditioned on energies. Immutable.
+    """The exact GP conditioned on labelled energies and forces. Immutable.
 
     Holds snapshots of the model components, the support units and coefficients,
     and the optimization report (None when fitted without optimization).
@@ -410,6 +458,11 @@ class ExactPosterior:
             ).reshape(-1)
         self._factor = solution.factor
         self._alpha = alpha
+        self._force_support = (
+            Observations.from_batch(data.observations.batch.clone().detach())
+            if len(data.observations.force_columns)
+            else None
+        )
         self.support = Units(
             data.units.features.clone(),
             data.units.weight.clone(),
@@ -418,9 +471,15 @@ class ExactPosterior:
             data.units.n_graphs,
         )
         # β_U = Wᵀα: the coefficient of each support unit.
-        self.coefficients = data.units.weight * alpha[data.units.graph]
+        energy_alpha = alpha.new_zeros(data.units.n_graphs)
+        energy_alpha[data.observations.energy_mask] = alpha[
+            : data.observations.n_energies
+        ]
+        self.coefficients = data.units.weight * energy_alpha[data.units.graph]
         with torch.no_grad():
             basis = self.mean.basis(data.observations.batch)
+            if basis is not None:
+                basis = basis[data.observations.energy_mask]
             self._basis = None if basis is None else basis.detach().clone()
 
     def _check(self, batch: Batch) -> None:
@@ -444,23 +503,44 @@ class ExactPosterior:
         """Posterior mean energies (@eq-mean), shape (n_graphs,)."""
         self._check(batch)
         units = self._units(batch, pos, cell)
+        if self._force_support is not None:
+            cross = self._cross_observations(batch, units)
+            energy: torch.Tensor = self.mean(batch, pos, cell)
+            conditioned: torch.Tensor = energy + cross.T @ self._alpha
+            return conditioned
         latent = segment_rows(
             (self._support_cross(units) @ self.coefficients)[:, None], units
         ).reshape(-1)
-        energy: torch.Tensor = self.mean(batch, pos, cell) + latent
+        energy = self.mean(batch, pos, cell) + latent
         basis = self.mean.basis(batch)
         if basis is not None and self._basis is not None:
             weights = self.mean.basis_covariance() @ (self._basis.T @ self._alpha)
             energy = energy + basis @ weights
         return energy
 
-    def _projection(self, batch: Batch, units: Units) -> torch.Tensor:
-        """V = L⁻¹ (W K(U, U*) W*ᵀ + Φ B Φ*ᵀ), (n, n*)."""
-        k = segment_rows(self._support_cross(units).T, self.support)  # (n, U*)
-        cross = segment_rows(k.T, units).T  # (n, n*)
+    def _cross_observations(self, batch: Batch, units: Units) -> torch.Tensor:
+        """Training observations against query energies, shape (n_obs, n*)."""
+        observations = self._force_support
+        if observations is None:
+            k = segment_rows(self._support_cross(units).T, self.support)
+            cross = segment_rows(k.T, units).T
+        else:
+            support_batch = observations.batch
+
+            def cross_energy(pos: torch.Tensor) -> torch.Tensor:
+                support = self._units(support_batch, pos, support_batch.cell)
+                return weighted_cross(self.kernel, support, units)
+
+            cross = observations.apply(cross_energy)
         basis = self.mean.basis(batch)
         if basis is not None and self._basis is not None:
-            cross = cross + self._basis @ self.mean.basis_covariance() @ basis.T
+            extra = self._basis @ self.mean.basis_covariance() @ basis.T
+            cross = torch.cat((cross[: len(extra)] + extra, cross[len(extra) :]))
+        return cross
+
+    def _projection(self, batch: Batch, units: Units) -> torch.Tensor:
+        """Training-to-query observation covariance whitened by the factor."""
+        cross = self._cross_observations(batch, units)
         projection: torch.Tensor = torch.linalg.solve_triangular(
             self._factor, cross, upper=False
         )

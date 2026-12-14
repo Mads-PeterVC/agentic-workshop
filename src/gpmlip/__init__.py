@@ -31,7 +31,7 @@ from gpmlip.kernels import (
 )
 from gpmlip.means import CompositionMean, Mean, ZeroMean
 from gpmlip.model import GPModel
-from gpmlip.noise import Noise, PerAtom, PerAtomSquared, PerStructure
+from gpmlip.noise import ForceNoise, Noise, PerAtom, PerAtomSquared, PerStructure
 from gpmlip.potentials import lennard_jones
 from gpmlip.units import AtomicUnits, GlobalUnits, SpeciesUnits, Units
 
@@ -43,6 +43,7 @@ __all__ = [
     "ExactInference",
     "ExactPosterior",
     "Featurizer",
+    "ForceNoise",
     "GPCalculator",
     "GPModel",
     "GlobalFeaturizer",

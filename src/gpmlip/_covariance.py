@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 from torch_geometric.data import Batch
 
+from gpmlip._observations import Observations
 from gpmlip.kernels.base import Kernel
 from gpmlip.means import Mean
 from gpmlip.units import Units
+
+if TYPE_CHECKING:
+    from gpmlip.model import GPModel
 
 # Within-structure blocks of a test batch are formed in groups of structures
 # with at most this many units, so that memory stays bounded.
@@ -101,3 +107,23 @@ def prior_cross_covariance(
         out = weighted_cross(kernel, units1, units2)
     extra = mean_covariance(mean, batch1, batch2, diagonal)
     return out if extra is None else out + extra
+
+
+def observation_cross_covariance(
+    model: GPModel, left: Observations, right: Observations
+) -> torch.Tensor:
+    """Latent covariance between independently selected observation rows."""
+    batch1, batch2 = left.batch, right.batch
+
+    def right_rows(pos1: torch.Tensor) -> torch.Tensor:
+        units1 = model.units(model.featurizer, batch1, pos1, batch1.cell)
+
+        def cross(pos2: torch.Tensor) -> torch.Tensor:
+            units2 = model.units(model.featurizer, batch2, pos2, batch2.cell)
+            return prior_cross_covariance(
+                model.kernel, model.mean, units1, units2, batch1, batch2
+            ).T
+
+        return right.apply(cross).T
+
+    return left.apply(right_rows)

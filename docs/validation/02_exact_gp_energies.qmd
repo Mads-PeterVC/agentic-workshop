@@ -61,6 +61,13 @@ def batch_of(atoms_list, cutoff):
     return Batch.from_data_list([StructureGraph.from_atoms(a, cutoff) for a in atoms_list])
 
 
+def energy_training_batch(atoms_list: list[Atoms], cutoff: float) -> Batch:
+    """Keep the original energy-only training objective."""
+    batch = batch_of(atoms_list, cutoff)
+    batch.force_mask.zero_()
+    return batch
+
+
 def lj_labelled(atoms):
     """Attach Lennard-Jones energy and forces, computed by gpmlip."""
     batch = batch_of([atoms], AR_R_CUT)
@@ -146,7 +153,7 @@ the same global features. Fixed hyperparameters, on a grid of length scales
 
 ```{python}
 #| echo: false
-sk_train = batch_of(lj_clusters(20, seed=3), lj_fz.cutoff)
+sk_train = energy_training_batch(lj_clusters(20, seed=3), lj_fz.cutoff)
 sk_test = batch_of(lj_clusters(10, seed=4), lj_fz.cutoff)
 x = lj_fz.global_features(sk_train, sk_train.pos, sk_train.cell).detach().numpy()
 xs = lj_fz.global_features(sk_test, sk_test.pos, sk_test.cell).detach().numpy()
@@ -252,7 +259,9 @@ fd_model = GPModel(
     SpeciesKernel(RBF(blocks=valle_oganov_blocks(cuau_fz)), cuau_fz.species),
     CompositionMean(cuau_fz.species), Noise(PerAtom()),
 )
-fd_posterior = ExactInference().fit(fd_model, batch_of(fd_train, cuau_fz.cutoff))
+fd_posterior = ExactInference().fit(
+    fd_model, energy_training_batch(fd_train, cuau_fz.cutoff)
+)
 
 
 def angular_margin(atoms):
@@ -332,7 +341,7 @@ def evaluate(make_model, pool, sizes, test, fz):
     for n in sizes:
         model = make_model()
         inference = ExactInference()
-        train = batch_of(pool[:n], fz.cutoff)
+        train = energy_training_batch(pool[:n], fz.cutoff)
         inference.fit(model, train, optimize=False)
         auto = {k: h.value.detach().clone() for k, h in model.hyperparameters()}
         start = time.perf_counter()

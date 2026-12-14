@@ -1,0 +1,114 @@
+---
+title: "Milestone 3: exact GP with forces, validation"
+description: "Mixed-label covariance, finite-difference convergence, and held-out Lennard–Jones predictions."
+---
+
+```{python}
+#| echo: false
+#| warning: false
+import sys
+from pathlib import Path
+
+import torch
+from IPython.display import Markdown, display
+
+repo = next(
+    path for path in (Path.cwd(), *Path.cwd().parents)
+    if (path / "tests" / "test_gp_force_training.py").is_file()
+)
+sys.path.insert(0, str(repo))
+
+from gpmlip import ExactInference
+from gpmlip._covariance import observation_cross_covariance
+from gpmlip._observations import Observations
+from tests.test_gp_force_training import (
+    finite_covariance, labelled_clusters, mixed_labels, model,
+)
+```
+
+## Mixed-label covariance
+
+The reference batch contains an energy-only structure, a force-only
+structure, and a structure with both an energy and a partial force mask.
+The numerical reference applies central differences to the latent energy
+covariance on each side independently. The table shows the change in each
+block between successive displacement sizes. The energy–force block has
+units of eV²/Å and the force–force block has units of eV²/Å².
+
+```{python}
+#| echo: false
+gp = model()
+train = mixed_labels()
+observations = Observations.from_batch(train)
+n_energy = observations.n_energies
+steps = (1e-3, 3e-4, 1e-4, 3e-5, 1e-5, 3e-6, 1e-6)
+sweep = [finite_covariance(gp, train, step) for step in steps]
+rows = [
+    "| Step (Å) | Max change, energy–force | Max change, force–force |",
+    "|---:|---:|---:|",
+]
+for step, previous, current in zip(steps[1:], sweep[:-1], sweep[1:]):
+    change = (current - previous).abs()
+    ef = change[:n_energy, n_energy:].max().item()
+    ff = change[n_energy:, n_energy:].max().item()
+    rows.append(f"| {step:.0e} | {ef:.2e} | {ff:.2e} |")
+display(Markdown("\n".join(rows)))
+
+reference = sweep[steps.index(1e-5)]
+actual = observation_cross_covariance(gp, observations, observations).detach()
+torch.testing.assert_close(
+    actual[:n_energy, n_energy:], reference[:n_energy, n_energy:],
+    atol=1e-8, rtol=2e-6,
+)
+torch.testing.assert_close(
+    actual[n_energy:, n_energy:], reference[n_energy:, n_energy:],
+    atol=1e-7, rtol=2e-5,
+)
+```
+
+## Held-out predictions
+
+Both fits use the same Lennard–Jones training structures, energy labels,
+kernel, mean, and energy noise. The second fit also conditions on the
+reference forces. Force RMSE pools all held-out atoms and Cartesian
+components.
+
+```{python}
+#| echo: false
+train = labelled_clusters(6, seed=8)
+held_out = labelled_clusters(5, seed=12)
+energy_only = train.clone()
+energy_only.force_mask.zero_()
+inference = ExactInference()
+
+def errors(labels):
+    posterior = inference.fit(model(), labels, optimize=False)
+    predicted = posterior.predict(held_out, energy_std=False)
+    return tuple(
+        (predicted[name] - held_out[name]).square().mean().sqrt().item()
+        for name in ("energy", "forces")
+    )
+
+energy_e, energy_f = errors(energy_only)
+joint_e, joint_f = errors(train)
+assert joint_f < energy_f
+display(Markdown(
+    "| Training observations | Energy RMSE (eV) | Force RMSE (eV/Å) |\n"
+    "|---|---:|---:|\n"
+    f"| Energies | {energy_e:.4g} | {energy_f:.4g} |\n"
+    f"| Energies and forces | {joint_e:.4g} | {joint_f:.4g} |"
+))
+display(Markdown(
+    f"Including forces reduced held-out force RMSE by "
+    f"{1 - joint_f / energy_f:.1%} on this split."
+))
+```
+
+## Interpretation
+
+The smaller displacements eventually amplify roundoff in the mixed
+derivative. The block-specific comparisons account for the difference
+between a first and a mixed second finite difference. At fixed GP
+settings, force observations improve force prediction on these unseen
+clusters. The energy RMSE quantifies how the same conditioning step
+affects the predicted energy surface on this split.

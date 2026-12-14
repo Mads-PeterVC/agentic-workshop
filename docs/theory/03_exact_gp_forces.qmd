@@ -4,8 +4,8 @@ description: "Observation layout and covariance for energy and force training."
 ---
 
 ::: {.callout-note}
-The observation design and validation approach have been reviewed.
-Force training and its validation are pending.
+Implemented and verified against the
+[mixed-label and Lennard–Jones references](../validation/03_exact_gp_forces.qmd).
 :::
 
 ## Scope
@@ -42,7 +42,14 @@ $\sigma_F^2$ to the conditioning matrix diagonal. Derive the automatic
 starting scale from the pooled spread of the selected reference force
 components after subtracting the prior mean's force predictions. Use a
 positive fallback for constant residuals and allow an explicit noise
-setting. Masked components do not enter the initialization statistic.
+setting through `Noise(force=ForceNoise(...))`. The initial standard
+deviation is 1% of the population standard deviation of the residuals,
+using 1 eV/Å as the residual scale when all selected residuals are
+equal. Masked components do not enter the initialization statistic.
+
+For force-only fits the default kernel initializer uses the force residual
+spread over a reference distance of 1 Å to set its energy scale.
+The likelihood uses the original force values and force noise.
 
 ## Covariance and derivatives
 
@@ -92,8 +99,12 @@ descriptor cutoffs. Sweep the central-difference displacement on the
 tiny reference batch to identify the range where truncation error and
 roundoff permit a reliable comparison. Use separate absolute and relative
 tolerances for the energy–force and force–force blocks, in their
-respective units. Set the numerical tolerances from that convergence
-study before running the comparisons against the implementation.
+respective units. The [validation sweep](../validation/03_exact_gp_forces.qmd)
+uses a displacement of `1e-5` Å for the comparison, before roundoff
+dominates the mixed differences. The energy–force block uses an absolute
+tolerance of `1e-8` eV²/Å and relative tolerance of `2e-6`. The force–force
+block uses an absolute tolerance of `1e-7` eV²/Å² and relative tolerance
+of `2e-5`.
 
 ## Decisions from review
 

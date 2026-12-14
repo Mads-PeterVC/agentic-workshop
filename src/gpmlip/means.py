@@ -40,6 +40,21 @@ class Mean(nn.Module):
         """Φ, shape (n_graphs, p), independent of positions; None by default."""
         return None
 
+    def forces(self, batch: Batch) -> torch.Tensor:
+        """Prior mean of the forces, with parameter gradients during fitting."""
+        create_graph = torch.is_grad_enabled()
+        with torch.enable_grad():
+            pos = batch.pos.detach().clone().requires_grad_(True)
+            energy: torch.Tensor = self(batch, pos, batch.cell.detach())
+            if energy.requires_grad:
+                gradients: tuple[torch.Tensor | None, ...] = torch.autograd.grad(
+                    energy.sum(), pos, allow_unused=True, create_graph=create_graph
+                )
+                (gradient,) = gradients
+                if gradient is not None:
+                    return -gradient
+        return torch.zeros_like(pos)
+
     def basis_covariance(self) -> torch.Tensor:
         """B, shape (p, p)."""
         raise NotImplementedError
@@ -132,6 +147,11 @@ class CompositionMean(Mean):
         rank = int((singular > PINV_RTOL * singular[0]).sum())
         self.coefficients = torch.linalg.pinv(n, rtol=PINV_RTOL) @ y
         self.row_space = vh[:rank].T.contiguous()
+
+    def forces(self, batch: Batch) -> torch.Tensor:
+        # A composition offset is constant in the atomic coordinates, including
+        # compositions represented only by force labels.
+        return torch.zeros_like(batch.pos)
 
     def forward(
         self, batch: Batch, pos: torch.Tensor, cell: torch.Tensor
