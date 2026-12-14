@@ -112,7 +112,8 @@ def test_posterior_is_immutable() -> None:
     assert posterior.kernel is not model.kernel
     assert posterior.mean is not model.mean
     assert posterior.noise is not model.noise
-    assert posterior.featurizer is model.featurizer
+    assert posterior.featurizer is not model.featurizer
+    assert posterior.units is not model.units
     for module in (posterior.kernel, posterior.mean, posterior.noise):
         for parameter in module.parameters():
             assert not parameter.requires_grad
@@ -123,6 +124,7 @@ def test_posterior_is_immutable() -> None:
         mean = model.mean
         assert isinstance(mean, CompositionMean)
         mean.coefficients.mul_(2.0)
+        fz.eta_atomic *= 2.0
     after = posterior.predict(test, energy_std_gradient=True)
     for key in before:
         assert torch.equal(before[key], after[key]), key

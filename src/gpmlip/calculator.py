@@ -5,15 +5,33 @@ See docs/theory/02_exact_gp_energies.qmd, section "ASE calculator".
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Protocol
 
+import torch
 from ase import Atoms
 from ase.calculators.calculator import Calculator, all_changes
 from ase.stress import full_3x3_to_voigt_6_stress
 from torch_geometric.data import Batch
 
-from gpmlip.exact import ExactPosterior
+from gpmlip.featurizers import Featurizer
 from gpmlip.graph import StructureGraph
+
+
+class Predictor(Protocol):
+    """A fitted model that can evaluate the properties requested by ASE."""
+
+    @property
+    def featurizer(self) -> Featurizer: ...
+
+    def predict(
+        self,
+        batch: Batch,
+        forces: bool = True,
+        stress: bool = False,
+        energy_std: bool = True,
+        energy_std_gradient: bool = False,
+        forces_covariance: bool = False,
+    ) -> dict[str, torch.Tensor]: ...
 
 
 class GPCalculator(Calculator):
@@ -36,7 +54,7 @@ class GPCalculator(Calculator):
 
     def __init__(
         self,
-        posterior: ExactPosterior,
+        posterior: Predictor,
         energy_std_gradient: bool = False,
         forces_covariance: bool = False,
         **kwargs: Any,

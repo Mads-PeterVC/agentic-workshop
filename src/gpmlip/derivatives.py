@@ -19,6 +19,7 @@ EnergyFunction = Callable[[Batch, torch.Tensor, torch.Tensor], torch.Tensor]
 SINGULAR_VOLUME = 1e-10  # relative to the product of the cell vector lengths
 
 
+@torch.enable_grad()
 def energy_and_derivatives(
     energy_fn: EnergyFunction,
     batch: Batch,
@@ -32,6 +33,11 @@ def energy_and_derivatives(
     ASE's sign. Raises ValueError if stress is requested for a graph with a
     singular cell.
     """
+    if not forces and not stress:
+        with torch.no_grad():
+            energy = energy_fn(batch, batch.pos.detach(), batch.cell.detach())
+            return {"energy": energy.detach()}
+
     pos = batch.pos.detach().clone().requires_grad_(forces)
     cell = batch.cell.detach().clone()
     inputs = [pos] if forces else []
@@ -52,9 +58,11 @@ def energy_and_derivatives(
         energy = energy_fn(batch, pos, cell)
 
     results = {"energy": energy.detach()}
-    if not inputs:
-        return results
-    gradients = torch.autograd.grad(energy.sum(), inputs, allow_unused=True)
+    gradients = (
+        torch.autograd.grad(energy.sum(), inputs, allow_unused=True)
+        if energy.requires_grad
+        else (None,) * len(inputs)
+    )
     gradients = tuple(
         torch.zeros_like(x) if g is None else g
         for x, g in zip(inputs, gradients, strict=True)

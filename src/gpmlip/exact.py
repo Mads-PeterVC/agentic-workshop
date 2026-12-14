@@ -409,9 +409,8 @@ class ExactInference:
 class ExactPosterior:
     """The exact GP conditioned on energies. Immutable.
 
-    Holds frozen copies of kernel, mean and noise, the featurizer and the
-    aggregation by reference, the support units and their coefficients, and
-    the optimization report (None when fitted without optimization).
+    Holds snapshots of the model components, the support units and coefficients,
+    and the optimization report (None when fitted without optimization).
     """
 
     featurizer: Featurizer
@@ -429,13 +428,16 @@ class ExactPosterior:
         data: TrainingData,
         report: OptimizationReport | None,
     ) -> None:
-        self.featurizer = model.featurizer
-        self.units = model.units
+        self.featurizer = (
+            _frozen(model.featurizer)
+            if isinstance(model.featurizer, torch.nn.Module)
+            else copy.deepcopy(model.featurizer)
+        )
+        self.units = copy.deepcopy(model.units)
         self.kernel = _frozen(model.kernel)
         self.mean = _frozen(model.mean)
         self.noise = _frozen(model.noise)
         self.report = report
-        self._train = data.batch
         self._domain = (
             GlobalDomain.of(data.batch)
             if _fixed_size(self.featurizer, self.units)
@@ -451,10 +453,18 @@ class ExactPosterior:
             ).reshape(-1)
         self._factor = solution.factor
         self._alpha = alpha
-        self.support = data.units
+        self.support = Units(
+            data.units.features.clone(),
+            data.units.weight.clone(),
+            data.units.graph.clone(),
+            data.units.species.clone(),
+            data.units.n_graphs,
+        )
         # β_U = Wᵀα: the coefficient of each support unit.
         self.coefficients = data.units.weight * alpha[data.units.graph]
-        self._basis = self.mean.basis(data.batch)
+        with torch.no_grad():
+            basis = self.mean.basis(data.batch)
+            self._basis = None if basis is None else basis.detach().clone()
 
     def _check(self, batch: Batch) -> None:
         if self._domain is not None:

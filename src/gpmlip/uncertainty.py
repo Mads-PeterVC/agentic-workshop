@@ -36,11 +36,14 @@ def energy_std(covariance: CrossCovariance, batch: Batch) -> torch.Tensor:
     return variance.clamp_min(0).sqrt()
 
 
+@torch.enable_grad()
 def energy_std_gradient(covariance: CrossCovariance, batch: Batch) -> torch.Tensor:
     """∂σ_E/∂r, shape (n_atoms, 3); zero where σ_E = 0."""
     pos = batch.pos.detach().clone().requires_grad_(True)
     cell = batch.cell.detach()
     variance = covariance(batch, pos, cell, pos, cell, diagonal=True)
+    if not variance.requires_grad:
+        return torch.zeros_like(pos)
     (gradient,) = torch.autograd.grad(variance.sum(), pos, allow_unused=True)
     if gradient is None:
         return torch.zeros_like(pos)
@@ -59,6 +62,7 @@ def _local_index(batch: Batch) -> torch.Tensor:
     return torch.arange(len(graph)) - first[graph]
 
 
+@torch.enable_grad()
 def forces_covariance(covariance: CrossCovariance, batch: Batch) -> torch.Tensor:
     """Covariance of each atom's force (@eq-force-cov), shape (n_atoms, 3, 3)."""
     cell = batch.cell.detach()
@@ -67,6 +71,8 @@ def forces_covariance(covariance: CrossCovariance, batch: Batch) -> torch.Tensor
     n_atoms = pos1.shape[0]
     out = torch.zeros(n_atoms, 3, 3, dtype=pos1.dtype)
     kappa = covariance(batch, pos1, cell, pos2, cell, diagonal=True)
+    if not kappa.requires_grad:
+        return out
     (first,) = torch.autograd.grad(
         kappa.sum(), pos1, create_graph=True, allow_unused=True
     )

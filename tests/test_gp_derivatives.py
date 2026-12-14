@@ -27,8 +27,11 @@ from gpmlip import (
     Scale,
     SpeciesKernel,
     ValleOganov,
+    ZeroMean,
     valle_oganov_blocks,
 )
+from gpmlip.derivatives import energy_and_derivatives
+from gpmlip.uncertainty import energy_std_gradient, forces_covariance
 from tests.gp_structures import (
     AGGREGATIONS,
     AWAY,
@@ -62,6 +65,42 @@ class Case:
     posterior: ExactPosterior
     test: Batch
     periodic: bool
+
+
+def test_constant_energy_and_covariance_have_zero_derivatives() -> None:
+    fz = lj_featurizer()
+    batch = batch_of(ar_crystals(2, seed=3), fz.cutoff)
+
+    def constant_covariance(
+        batch: Batch,
+        pos1: torch.Tensor,
+        cell1: torch.Tensor,
+        pos2: torch.Tensor,
+        cell2: torch.Tensor,
+        diagonal: bool = False,
+    ) -> torch.Tensor:
+        return torch.ones_like(batch.energy)
+
+    result = energy_and_derivatives(ZeroMean(), batch, stress=True)
+    torch.testing.assert_close(result["forces"], torch.zeros_like(batch.pos))
+    torch.testing.assert_close(result["stress"], torch.zeros_like(batch.cell))
+    torch.testing.assert_close(
+        energy_std_gradient(constant_covariance, batch), torch.zeros_like(batch.pos)
+    )
+    covariance = forces_covariance(constant_covariance, batch)
+    torch.testing.assert_close(covariance, batch.pos.new_zeros(len(batch.pos), 3, 3))
+
+
+def test_prediction_under_no_grad() -> None:
+    case = build("global_periodic")
+    expected = case.posterior.predict(
+        case.test, stress=True, energy_std_gradient=True, forces_covariance=True
+    )
+    with torch.no_grad():
+        actual = case.posterior.predict(
+            case.test, stress=True, energy_std_gradient=True, forces_covariance=True
+        )
+    torch.testing.assert_close(actual, expected)
 
 
 def kernel_for(kind: str, fz: ValleOganov) -> Kernel:
