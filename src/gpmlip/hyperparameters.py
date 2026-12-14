@@ -235,8 +235,10 @@ HyperparameterLike = Hyperparameter | ValueLike | Auto
 
 def residual_energy_scale(residuals: torch.Tensor) -> torch.Tensor:
     """Population standard deviation, with a 1 eV fallback for constant residuals."""
-    spread = residuals.detach().std(correction=0)
-    return torch.where(spread == 0, torch.ones_like(spread), spread)
+    residuals = residuals.detach()
+    low, high = torch.aminmax(residuals)
+    spread = residuals.std(correction=0)
+    return torch.where(low == high, torch.ones_like(spread), spread)
 
 
 def as_hyperparameter(

@@ -27,6 +27,7 @@ from gpmlip import (
     PerStructure,
     Scale,
     SpeciesKernel,
+    ZeroMean,
     valle_oganov_blocks,
 )
 from tests.gp_structures import (
@@ -186,11 +187,22 @@ def test_zero_residual_auto_scales() -> None:
     assert torch.count_nonzero(result["forces"]) == 0
 
 
+def test_nonzero_constant_residual_uses_fallback_scale() -> None:
+    model = global_model()
+    model.mean = ZeroMean()
+    structure = lj_clusters(1, seed=3)[0]
+    structure.calc = SinglePointCalculator(structure, energy=0.1)
+    train = batch_of([structure] * 3, model.featurizer.cutoff)
+    posterior = ExactInference().fit(model, train, optimize=False)
+    assert torch.isfinite(ExactInference().log_marginal_likelihood(model, train))
+    assert torch.all(posterior.noise_variance(train) > 0)
+
+
 def test_fitted_model_state_round_trip() -> None:
     source = global_model()
     train = batch_of(lj_clusters(3, seed=3), source.featurizer.cutoff)
     inference = ExactInference()
-    inference.fit(source, train, optimize=False)
+    posterior = inference.fit(source, train, optimize=False)
     checkpoint = {name: tensor.clone() for name, tensor in source.state_dict().items()}
     restored = global_model()
     restored.load_state_dict(checkpoint)
@@ -202,4 +214,8 @@ def test_fitted_model_state_round_trip() -> None:
     torch.testing.assert_close(
         restored.mean(testing, testing.pos, testing.cell),
         source.mean(testing, testing.pos, testing.cell),
+    )
+    restored_posterior = inference.fit(restored, train, optimize=False)
+    torch.testing.assert_close(
+        restored_posterior.predict(testing), posterior.predict(testing)
     )
