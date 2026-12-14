@@ -17,6 +17,17 @@ the future sparse formulations, carry the geometry-independent
 composition basis as a separate finite-dimensional prior term, so its
 energy covariance is represented and its force rows are zero.
 
-The force-noise initialization, analytic-potential comparison dataset,
-and derivative tolerances require review with the full force-training
-implementation proposal. They do not affect the energy-only extraction.
+## Decisions for force training
+
+- Use a shared Gaussian noise standard deviation for labelled Cartesian
+  force components. Initialize it from the spread after subtracting the
+  prior mean's forces. Retain a positive fallback for a constant residual
+  and an explicit override.
+- Use Lennard–Jones argon clusters for the end-to-end comparison.
+  Hold the train/test split, energy labels, and kernel settings fixed.
+  Require a decrease in held-out force RMSE when training includes forces
+  and report energy RMSE for both fits.
+- Start with the float64 derivative conventions from milestone 2. Choose
+  separate absolute and relative tolerances for the energy–force and
+  force–force blocks from a finite-difference step sweep on the independent
+  reference before implementing the comparisons.

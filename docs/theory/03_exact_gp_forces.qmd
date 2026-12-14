@@ -4,8 +4,8 @@ description: "Observation layout and covariance for energy and force training."
 ---
 
 ::: {.callout-note}
-The observation design has been reviewed for the stabilization pass.
-Force training and its validation are milestone 3 work.
+The observation design and validation approach have been reviewed.
+Force training and its validation are pending.
 :::
 
 ## Scope
@@ -33,6 +33,16 @@ set without energies needs an explicitly chosen mean that can be used
 without an energy fit, such as `ZeroMean`. Forces alone leave an
 additive energy reference undetermined. Milestone 2's energy-only entry
 point keeps its requirement of two labelled structures.
+
+## Force noise
+
+Assign one noise standard deviation $\sigma_F$, in eV/Å, to all selected
+Cartesian force components. Each force observation contributes
+$\sigma_F^2$ to the conditioning matrix diagonal. Derive the automatic
+starting scale from the pooled spread of the selected reference force
+components after subtracting the prior mean's force predictions. Use a
+positive fallback for constant residuals and allow an explicit noise
+setting. Masked components do not enter the initialization statistic.
 
 ## Covariance and derivatives
 
@@ -66,16 +76,24 @@ the same row semantics.
   reference. Check the force signs against central differences and
   verify symmetry and positive semidefiniteness up to roundoff.
 - Compare force predictions with central derivatives of posterior
-  energies. For the analytic-potential comparison, use the same
-  train/test structures and kernel settings for models fitted with
-  and without forces. Evaluate energies and forces on held-out
-  geometries.
+  energies.
+- Use the existing Lennard–Jones argon cluster generator and a
+  deterministic train/test split. Fit both models on the same training
+  structures with the same energy labels, descriptor, kernel settings,
+  mean, and energy noise. Only one model also receives the reference
+  forces. Its held-out force RMSE, pooled over atoms and Cartesian
+  components, must be lower. Report held-out energy RMSE for both fits.
 
-Use float64 and the derivative test conventions from
+## Derivative tolerances
+
+Use the float64 derivative conventions from
 [milestone 2](02_exact_gp_energies.qmd), including structures away from
-descriptor cutoffs. The analytic-potential dataset, force-noise
-initialization, and force-specific tolerances still need review before
-implementing milestone 3.
+descriptor cutoffs. Sweep the central-difference displacement on the
+tiny reference batch to identify the range where truncation error and
+roundoff permit a reliable comparison. Use separate absolute and relative
+tolerances for the energy–force and force–force blocks, in their
+respective units. Set the numerical tolerances from that convergence
+study before running the comparisons against the implementation.
 
 ## Decisions from review
 
@@ -87,3 +105,9 @@ implementing milestone 3.
 - Treat the observation layout as a selection of physical quantities.
   Leave the dense, projected, and variational objective implementations
   to their respective inference backends.
+- Use one shared force-noise scale initialized from labelled force
+  residuals, with a positive fallback and explicit override.
+- Require lower held-out force RMSE on the Lennard–Jones cluster dataset
+  when the fit includes forces. Report energy RMSE for both fits.
+- Set block-specific absolute and relative derivative tolerances from
+  float64 finite-difference convergence on the independent reference.
