@@ -660,7 +660,7 @@ recomputation are possible later but not planned: projected-process inference
 | `gpmlip.noise` | `Noise`, `PerAtom`, `PerStructure`, `PerAtomSquared` |
 | `gpmlip.model` | `GPModel` |
 | `gpmlip.uncertainty` | energy std, its gradient and the force covariance from a cross-covariance function |
-| `gpmlip.exact` | `ExactInference`, `ExactPosterior`, `OptimizationSettings`, `OptimizationReport` |
+| `gpmlip.inference` (also available from `gpmlip.exact`) | `ExactInference`, `ExactPosterior`, `OptimizationSettings`, `OptimizationReport` |
 | `gpmlip.calculator` | `GPCalculator` |
 
 One existing protocol gains a member: `GlobalFeaturizer.global_fixed_size`,

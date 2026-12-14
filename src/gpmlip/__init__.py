@@ -12,7 +12,12 @@ from gpmlip.exact import (
     OptimizationSettings,
     StartReport,
 )
-from gpmlip.featurizers import Featurizer, GlobalFeaturizer, ValleOganov
+from gpmlip.featurizers import (
+    Featurizer,
+    GlobalFeaturizer,
+    ValleOganov,
+    valle_oganov_blocks,
+)
 from gpmlip.graph import StructureGraph, build_edges, check_cutoff, edge_vectors
 from gpmlip.hyperparameters import Hyperparameter
 from gpmlip.kernels import (
@@ -23,7 +28,6 @@ from gpmlip.kernels import (
     Scale,
     SpeciesKernel,
     Sum,
-    valle_oganov_blocks,
 )
 from gpmlip.means import CompositionMean, Mean, ZeroMean
 from gpmlip.model import GPModel

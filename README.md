@@ -23,7 +23,10 @@ every push.
 ```
 pyproject.toml   package metadata, pixi environment and tasks, tool configuration
 CLAUDE.md        instructions Claude Code reads at the start of every session
-src/gpmlip/      the package
+src/gpmlip/                 GP model, structures, observations, and prediction
+src/gpmlip/featurizers/     atomistic feature interfaces and implementations
+src/gpmlip/kernels/         kernels and kernel composition
+src/gpmlip/inference/       fitting and posterior inference backends
 tests/           pytest tests
 docs/            Quarto site: spec, theory, validation documents
 ```
