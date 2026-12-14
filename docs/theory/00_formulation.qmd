@@ -99,8 +99,8 @@ into `(n_graphs, ...)`. Every scalar is stored as a float64 tensor, because a
 Python float on a `Data` object is batched to float32.
 
 Missing labels are explicit masks, not NaN, so a missing value can never
-propagate silently into a sum. The force mask is per atom: it has the shape of
-`forces`, so a likelihood indexes with it directly, and it can leave out
+propagate silently into a sum. The force mask has shape `(n_atoms,)`.
+Indexing the first axis of `forces` selects all three components per atom and can leave out
 selected atoms (for example a fixed template). A per-structure flag, when
 needed, is the minimum of `force_mask` over each graph's atoms. Stress is
 reserved but not a training target in the roadmap.

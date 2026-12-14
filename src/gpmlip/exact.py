@@ -15,15 +15,14 @@ import torch
 from torch_geometric.data import Batch
 
 from gpmlip import uncertainty
+from gpmlip._observations import EnergyObservations, atom_counts
 from gpmlip.derivatives import energy_and_derivatives
 from gpmlip.featurizers import Featurizer, GlobalFeaturizer
-from gpmlip.graph import atom_graph
 from gpmlip.hyperparameters import Hyperparameter
 from gpmlip.kernels import Kernel
 from gpmlip.means import Mean
 from gpmlip.model import (
     GPModel,
-    mean_covariance,
     prior_cross_covariance,
     segment_rows,
 )
@@ -73,11 +72,6 @@ class OptimizationReport:
 # --- Training data ------------------------------------------------------------
 
 
-def _n_atoms(batch: Batch) -> torch.Tensor:
-    n_graphs = int(batch.cell.shape[0])
-    return torch.bincount(atom_graph(batch), minlength=n_graphs).to(torch.float64)
-
-
 def _periodic(batch: Batch) -> torch.Tensor:
     return torch.as_tensor(batch.pbc, dtype=torch.bool).reshape(-1, 3).all(dim=1)
 
@@ -105,7 +99,7 @@ class GlobalDomain:
 
     @staticmethod
     def of(batch: Batch) -> GlobalDomain:
-        counts = _n_atoms(batch)
+        counts = atom_counts(batch)
         if not bool((counts == counts[0]).all()):
             raise ValueError(
                 "global units of this featurizer need one number of atoms; the "
@@ -124,7 +118,7 @@ class GlobalDomain:
         return GlobalDomain(int(counts[0]), volume)
 
     def check(self, batch: Batch) -> None:
-        counts = _n_atoms(batch)
+        counts = atom_counts(batch)
         if bool((counts != self.n_atoms).any()):
             raise ValueError(
                 f"global units were trained on {self.n_atoms} atoms; cannot "
@@ -150,38 +144,18 @@ class GlobalDomain:
 class TrainingData:
     """The labelled training structures, their units and labels, computed once."""
 
-    batch: Batch
+    observations: EnergyObservations
     units: Units
-    energy: torch.Tensor
-    n_atoms: torch.Tensor
-
-
-def _labelled(train: Batch) -> Batch:
-    labelled = torch.as_tensor(train.has_energy, dtype=torch.bool).reshape(-1)
-    n_graphs = int(train.cell.shape[0])
-    if int(labelled.sum()) < 2:
-        raise ValueError(
-            f"at least two structures with energy labels are needed, got "
-            f"{int(labelled.sum())} of {n_graphs}"
-        )
-    if bool(labelled.all()):
-        return train
-    graphs = [train.get_example(int(k)) for k in labelled.nonzero().reshape(-1)]
-    return Batch.from_data_list(graphs)
 
 
 def _training_data(model: GPModel, train: Batch) -> TrainingData:
-    batch = _labelled(train)
+    observations = EnergyObservations.from_batch(train, minimum=2)
+    batch = observations.batch
     if _fixed_size(model.featurizer, model.units):
         GlobalDomain.of(batch)
     with torch.no_grad():
         units = model.units(model.featurizer, batch, batch.pos, batch.cell)
-    return TrainingData(
-        batch,
-        units.detach(),
-        torch.as_tensor(batch.energy, dtype=torch.float64).reshape(-1),
-        _n_atoms(batch),
-    )
+    return TrainingData(observations, units.detach())
 
 
 # --- The marginal likelihood --------------------------------------------------
@@ -213,25 +187,13 @@ class Solution:
 
 
 def _solve(model: GPModel, data: TrainingData) -> Solution:
-    batch = data.batch
-    k = segment_rows(
-        segment_rows(
-            model.kernel(
-                data.units.features,
-                data.units.species,
-                data.units.features,
-                data.units.species,
-            ),
-            data.units,
-        ).T,
-        data.units,
-    ).T
-    extra = mean_covariance(model.mean, batch, batch)
-    if extra is not None:
-        k = k + extra
-    k = k + torch.diag(model.noise.energy.variance(data.n_atoms))
-    m = model.mean(batch, batch.pos.detach(), batch.cell.detach())
-    r = data.energy - m
+    observations = data.observations
+    batch = observations.batch
+    k = prior_cross_covariance(
+        model.kernel, model.mean, data.units, data.units, batch, batch
+    )
+    k = k + torch.diag(observations.noise_variance(model.noise))
+    r = observations.residuals(model.mean)
     factor = _cholesky(k, model)
     whitened = torch.linalg.solve_triangular(factor, r[:, None], upper=False)
     return Solution(r, factor, whitened.reshape(-1))
@@ -239,7 +201,7 @@ def _solve(model: GPModel, data: TrainingData) -> Solution:
 
 def _log_marginal_likelihood(model: GPModel, data: TrainingData) -> torch.Tensor:
     solution = _solve(model, data)
-    n = len(data.energy)
+    n = len(data.observations.targets)
     return (
         -0.5 * (solution.whitened**2).sum()
         - solution.factor.diagonal().log().sum()
@@ -287,7 +249,7 @@ def _run_start(
     """One L-BFGS run from the current hyperparameters, in place."""
     free = _free(model)
     raws = [h.raw for h in free]
-    n = len(data.energy)
+    n = len(data.observations.targets)
     if not raws:
         return float(_log_marginal_likelihood(model, data)), 0, "converged"
     max_eval = settings.max_iter * 5 // 4
@@ -393,14 +355,12 @@ class ExactInference:
         ValueError for invalid training data; RuntimeError if every start of
         the optimizer fails."""
         data = _training_data(model, train)
-        batch = data.batch
-        model.mean.fit(batch)
+        observations = data.observations
+        model.mean.fit(observations.batch)
         with torch.no_grad():
-            residuals = data.energy - model.mean(
-                batch, batch.pos.detach(), batch.cell.detach()
-            )
+            residuals = observations.residuals(model.mean)
         model.kernel.resolve_auto(data.units, residuals)
-        model.noise.energy.resolve_auto(residuals, data.n_atoms)
+        model.noise.energy.resolve_auto(residuals, observations.n_atoms)
         _check_resolved(model)
         report = _optimize(model, data, self.settings) if optimize else None
         return ExactPosterior(model, data, report)
@@ -439,7 +399,7 @@ class ExactPosterior:
         self.noise = _frozen(model.noise)
         self.report = report
         self._domain = (
-            GlobalDomain.of(data.batch)
+            GlobalDomain.of(data.observations.batch)
             if _fixed_size(self.featurizer, self.units)
             else None
         )
@@ -463,7 +423,7 @@ class ExactPosterior:
         # β_U = Wᵀα: the coefficient of each support unit.
         self.coefficients = data.units.weight * alpha[data.units.graph]
         with torch.no_grad():
-            basis = self.mean.basis(data.batch)
+            basis = self.mean.basis(data.observations.batch)
             self._basis = None if basis is None else basis.detach().clone()
 
     def _check(self, batch: Batch) -> None:
@@ -524,7 +484,7 @@ class ExactPosterior:
         units1 = self._units(batch, pos1, cell1)
         units2 = self._units(batch, pos2, cell2)
         prior = prior_cross_covariance(
-            self.kernel, self.mean, units1, units2, batch, diagonal
+            self.kernel, self.mean, units1, units2, batch, batch, diagonal=diagonal
         )
         v1 = self._projection(batch, units1)
         v2 = self._projection(batch, units2)
@@ -541,7 +501,7 @@ class ExactPosterior:
     def noise_variance(self, batch: Batch) -> torch.Tensor:
         """σ² ν(N_s), shape (n_graphs,)."""
         with torch.no_grad():
-            return self.noise.energy.variance(_n_atoms(batch))
+            return self.noise.energy.variance(atom_counts(batch))
 
     def predict(
         self,

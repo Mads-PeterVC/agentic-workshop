@@ -29,6 +29,7 @@ from gpmlip import (
     ZeroMean,
     valle_oganov_blocks,
 )
+from gpmlip.model import prior_cross_covariance
 from gpmlip.noise import EnergyNoise
 from tests.gp_structures import (
     AGGREGATIONS,
@@ -233,6 +234,29 @@ def fixed_rbf(fz: ValleOganov) -> Scale:
     ell = Hyperparameter(12.0, bounds=(0.1, 1e3))
     scale = Hyperparameter(0.01, bounds=(1e-4, 1.0))
     return Scale(RBF(lengthscale=ell), scale=scale)
+
+
+def test_prior_cross_covariance_between_independent_batches() -> None:
+    fz, train, test = data("global")
+    mean = ConstantPrior(0.1)
+    kernel = fixed_rbf(fz)
+    units = GlobalUnits()
+    left = units(fz, train, train.pos, train.cell)
+    right = units(fz, test, test.pos, test.cell)
+    expected = (
+        prior_covariance(
+            kernel,
+            reference_units("global", fz, train),
+            left.n_graphs,
+            reference_units("global", fz, test),
+            right.n_graphs,
+        )
+        + 0.1**2
+    )
+    cross = prior_cross_covariance(kernel, mean, left, right, train, test)
+    reverse = prior_cross_covariance(kernel, mean, right, left, test, train)
+    torch.testing.assert_close(cross, expected, rtol=RTOL_DENSE, atol=0)
+    torch.testing.assert_close(reverse, expected.T, rtol=RTOL_DENSE, atol=0)
 
 
 def test_mean_with_covariance_equals_constant_kernel() -> None:

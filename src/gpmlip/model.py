@@ -146,7 +146,7 @@ class GPModel(nn.Module):
         units1 = self.units(self.featurizer, batch, pos1, cell1)
         units2 = self.units(self.featurizer, batch, pos2, cell2)
         return prior_cross_covariance(
-            self.kernel, self.mean, units1, units2, batch, diagonal
+            self.kernel, self.mean, units1, units2, batch, batch, diagonal=diagonal
         )
 
 
@@ -155,13 +155,17 @@ def prior_cross_covariance(
     mean: Mean,
     units1: Units,
     units2: Units,
-    batch: Batch,
-    diagonal: bool,
+    batch1: Batch,
+    batch2: Batch,
+    *,
+    diagonal: bool = False,
 ) -> torch.Tensor:
-    """@eq-prior-cov between two geometries of the same batch."""
+    """Latent energy covariance, or paired diagonal for one batch at two geometries."""
     if diagonal:
+        if batch1 is not batch2:
+            raise ValueError("the paired covariance diagonal requires the same batch")
         out = weighted_cross_diagonal(kernel, units1, units2)
     else:
         out = weighted_cross(kernel, units1, units2)
-    extra = mean_covariance(mean, batch, batch, diagonal)
+    extra = mean_covariance(mean, batch1, batch2, diagonal)
     return out if extra is None else out + extra

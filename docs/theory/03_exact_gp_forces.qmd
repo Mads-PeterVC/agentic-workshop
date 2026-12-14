@@ -1,0 +1,89 @@
+---
+title: "Exact GP with force observations"
+description: "Observation layout and covariance for energy and force training."
+---
+
+::: {.callout-note}
+The observation design has been reviewed for the stabilization pass.
+Force training and its validation are milestone 3 work.
+:::
+
+## Scope
+
+Exact inference is the dense reference for learning from energies and
+forces together. This milestone uses independent Gaussian observation
+noise, with an energy variance given by the existing energy noise model
+and a separate force variance in (eV/Å)². Stress labels, correlated
+observation noise, and inducing variables are outside the milestone.
+
+## Observation layout
+
+An observation batch describes the selected scalar rows of a structure
+batch. Use all labelled energies in graph order, followed by labelled
+force components in concatenated atom order and then Cartesian component
+order. `has_energy` selects energy rows. `force_mask` selects atoms and
+includes all three components for each selected atom. Keep the energy
+and force selections independent so a structure can supply either or
+both. Apply the same row ordering to targets, prior means, variances, and
+covariance axes. Use the complete structure and neighbour graph when
+computing each row, including atoms whose labels were masked.
+
+Fit the composition baseline from available energy labels. A training
+set without energies needs an explicitly chosen mean that can be used
+without an energy fit, such as `ZeroMean`. Forces alone leave an
+additive energy reference undetermined. Milestone 2's energy-only entry
+point keeps its requirement of two labelled structures.
+
+## Covariance and derivatives
+
+For two independently batched geometries, let $K_{EE}$ be the weighted
+energy covariance defined in [milestone 2](02_exact_gp_energies.qmd).
+Each force row applies $-\partial/\partial r_{i\alpha}$ to the
+corresponding energy on its side of $K_{EE}$. Hence $K_{FE}$ has one
+minus sign and $K_{FF}$ is the mixed derivative with a positive sign.
+The same operators apply to the prior mean. Assemble latent covariance
+first and add observation noise only to the conditioning matrix.
+The geometry-independent mean basis contributes to energy rows and has
+zero derivative on force rows.
+
+Differentiate separately with respect to the left and right geometry,
+including when both sides represent the same labelled structures.
+This keeps the force–force block a mixed derivative. The layout owns
+selection and ordering. The covariance implementation can evaluate
+selected rows without building an unmasked Cartesian Hessian. The
+exact solver receives dense observation covariance, a residual vector,
+and noise variances in that order. Later backends can request
+observation-to-inducing covariance and selected prior variances with
+the same row semantics.
+
+## Acceptance criteria
+
+- The energy-only reference continues to match the existing dense,
+  scikit-learn, and marginal-likelihood gradient tests.
+- On a tiny batch with an energy-only structure, a force-only structure,
+  and a structure with some masked atoms, compare the selected
+  $K_{EE}$, $K_{EF}$, $K_{FE}$, and $K_{FF}$ blocks with a direct dense
+  reference. Check the force signs against central differences and
+  verify symmetry and positive semidefiniteness up to roundoff.
+- Compare force predictions with central derivatives of posterior
+  energies. For the analytic-potential comparison, use the same
+  train/test structures and kernel settings for models fitted with
+  and without forces. Evaluate energies and forces on held-out
+  geometries.
+
+Use float64 and the derivative test conventions from
+[milestone 2](02_exact_gp_energies.qmd), including structures away from
+descriptor cutoffs. The analytic-potential dataset, force-noise
+initialization, and force-specific tolerances still need review before
+implementing milestone 3.
+
+## Decisions from review
+
+- Keep the layout internal while developing force training.
+- Preserve the energy-only solve and its validation during the
+  extraction. Build covariance between independent batches. Keep the
+  paired diagonal operation used by prediction for corresponding
+  structures evaluated at two geometries.
+- Treat the observation layout as a selection of physical quantities.
+  Leave the dense, projected, and variational objective implementations
+  to their respective inference backends.
