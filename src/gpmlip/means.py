@@ -6,6 +6,7 @@ See docs/theory/02_exact_gp_energies.qmd, section "Means".
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Any
 
 import torch
 from torch import nn
@@ -93,7 +94,36 @@ class CompositionMean(Mean):
         self.register_buffer("coefficients", torch.zeros(s, dtype=torch.float64))
         # An orthonormal basis of the training compositions' row space, (S, r).
         self.register_buffer("row_space", torch.zeros(s, 0, dtype=torch.float64))
-        self._fitted = False
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        # The number of observed composition directions is only known after fit.
+        basis = state_dict.get(prefix + "row_space")
+        species_count = len(self.species)
+        if (
+            isinstance(basis, torch.Tensor)
+            and basis.ndim == 2
+            and basis.shape[0] == species_count
+            and basis.shape[1] <= species_count
+        ):
+            self.row_space = self.row_space.new_empty(basis.shape)
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
 
     def fit(self, batch: Batch) -> None:
         n = compositions(batch, self.species)
@@ -102,12 +132,11 @@ class CompositionMean(Mean):
         rank = int((singular > PINV_RTOL * singular[0]).sum())
         self.coefficients = torch.linalg.pinv(n, rtol=PINV_RTOL) @ y
         self.row_space = vh[:rank].T.contiguous()
-        self._fitted = True
 
     def forward(
         self, batch: Batch, pos: torch.Tensor, cell: torch.Tensor
     ) -> torch.Tensor:
-        if not self._fitted:
+        if self.row_space.shape[1] == 0:
             raise RuntimeError("CompositionMean is not fitted")
         n = compositions(batch, self.species)
         outside = n - (n @ self.row_space) @ self.row_space.T

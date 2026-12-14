@@ -12,7 +12,12 @@ import torch
 from torch import nn
 
 from gpmlip.featurizers import ValleOganov
-from gpmlip.hyperparameters import Hyperparameter, HyperparameterLike, as_hyperparameter
+from gpmlip.hyperparameters import (
+    Hyperparameter,
+    HyperparameterLike,
+    as_hyperparameter,
+    residual_energy_scale,
+)
 from gpmlip.units import Units
 
 AUTO_MAX_UNITS = 1000  # units drawn for the median distance of the auto rule
@@ -85,7 +90,7 @@ def auto_signal_scale(units: Units, residuals: torch.Tensor) -> torch.Tensor:
     sum_w2 = torch.zeros(units.n_graphs, dtype=units.weight.dtype).index_add(
         0, units.graph, units.weight**2
     )
-    return residuals.std(correction=0) / sum_w2.mean().sqrt()
+    return residual_energy_scale(residuals) / sum_w2.mean().sqrt()
 
 
 def _resolve_scale(h: Hyperparameter, units: Units, residuals: torch.Tensor) -> None:
@@ -273,7 +278,7 @@ class RBF(Kernel):
             empty = [b for b, f in zip(blocks, fix, strict=True) if f]
             warnings.warn(
                 f"feature blocks {empty} have no non-zero distance in the "
-                "training data; their length scale is fixed at 1",
+                "training data; their length scale will be held fixed",
                 UserWarning,
                 stacklevel=2,
             )

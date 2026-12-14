@@ -76,7 +76,6 @@ class Hyperparameter(nn.Module):
         self.register_buffer("held", nan.clone())
         # An explicit value waiting for its (auto) bounds.
         self._pending: torch.Tensor | None = initial
-        self._has_value = False
 
         if not isinstance(bounds, str):
             self._set_bounds(bounds)
@@ -98,7 +97,8 @@ class Hyperparameter(nn.Module):
     @property
     def resolved(self) -> bool:
         """Whether value and bounds are known."""
-        return self._has_value
+        # Both set_value and state_dict loading populate this buffer.
+        return bool(torch.isfinite(self.held).all())
 
     @property
     def bounds(self) -> tuple[torch.Tensor, torch.Tensor]:
@@ -115,7 +115,7 @@ class Hyperparameter(nn.Module):
     @property
     def value(self) -> torch.Tensor:
         """θ, differentiable with respect to `raw`. RuntimeError if unresolved."""
-        if not self._has_value:
+        if not self.resolved:
             raise RuntimeError(
                 "hyperparameter not resolved: its value or bounds are 'auto' and "
                 "no fit has derived them yet"
@@ -153,8 +153,6 @@ class Hyperparameter(nn.Module):
         with torch.no_grad():
             self.raw.copy_(self._raw_of(theta))
             self.held.copy_(theta)
-        self._has_value = True
-        self._pending = None
 
     def set_raw_from_unit(self, unit: torch.Tensor, mask: torch.Tensor) -> None:
         """Set the elements in `mask` to log θ = log lo + unit · Δ, unit ∈ (0, 1)."""
@@ -200,13 +198,13 @@ class Hyperparameter(nn.Module):
             else torch.as_tensor(fix, dtype=torch.bool).expand(shape).clone()
         )
         # The value to place: a carried or explicit one, else the derived one.
-        if self._has_value:
+        if self.resolved:
             current = self.value.detach().clone()
         elif self._pending is not None:
             current = self._pending
         else:
             current = derived
-        newly_fixed = fix_mask & ~self.auto_fixed
+        newly_fixed = fix_mask & ~self.auto_fixed & self._auto_value & ~self.user_fixed
         current = torch.where(newly_fixed, derived, current)
 
         if self._auto_bounds:
@@ -217,17 +215,28 @@ class Hyperparameter(nn.Module):
         log_theta = current.log()
         margin = torch.minimum(torch.full_like(lo, CARRY_MARGIN), 0.5 * (hi - lo))
         inside = log_theta.clamp(lo + margin, hi - margin)
-        # A fixed element keeps its value: widen its bounds rather than move it.
+        # Automatic bounds can widen to retain a fixed value. With explicit
+        # bounds, a newly derived fallback must fit inside the supplied interval.
         fixed = self.fixed
         outside_fixed = fixed & ((log_theta <= lo) | (log_theta >= hi))
-        if bool(outside_fixed.any()):
+        if self._auto_bounds and bool(outside_fixed.any()):
             self.lower.copy_(torch.where(outside_fixed, current / math.e, self.lower))
             self.upper.copy_(torch.where(outside_fixed, current * math.e, self.upper))
+        elif not self._auto_bounds:
+            current = torch.where(
+                outside_fixed & self._auto_value, inside.exp(), current
+            )
         moved = ~fixed & (inside != log_theta)
         self.set_value(torch.where(moved, inside.exp(), current))
 
 
 HyperparameterLike = Hyperparameter | ValueLike | Auto
+
+
+def residual_energy_scale(residuals: torch.Tensor) -> torch.Tensor:
+    """Population standard deviation, with a 1 eV fallback for constant residuals."""
+    spread = residuals.detach().std(correction=0)
+    return torch.where(spread == 0, torch.ones_like(spread), spread)
 
 
 def as_hyperparameter(

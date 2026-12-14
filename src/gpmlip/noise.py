@@ -8,7 +8,12 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from gpmlip.hyperparameters import Hyperparameter, HyperparameterLike, as_hyperparameter
+from gpmlip.hyperparameters import (
+    Hyperparameter,
+    HyperparameterLike,
+    as_hyperparameter,
+    residual_energy_scale,
+)
 
 AUTO_FRACTION = 1e-2  # auto σ: this fraction of the residuals' spread
 AUTO_LOWER = 1e-3  # auto bounds: [AUTO_LOWER σ, AUTO_UPPER σ]
@@ -35,7 +40,7 @@ class EnergyNoise(nn.Module):
     def resolve_auto(self, residuals: torch.Tensor, n_atoms: torch.Tensor) -> None:
         """Derive "auto" value and bounds of σ from the residuals after the mean."""
         nu = self.nu(n_atoms.to(torch.float64))
-        sigma = AUTO_FRACTION * residuals.detach().std(correction=0) / nu.mean().sqrt()
+        sigma = AUTO_FRACTION * residual_energy_scale(residuals) / nu.mean().sqrt()
         self.sigma.resolve(sigma, (AUTO_LOWER * sigma, AUTO_UPPER * sigma))
 
 

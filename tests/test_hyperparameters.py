@@ -28,6 +28,7 @@ from gpmlip import (
     ValleOganov,
     valle_oganov_blocks,
 )
+from gpmlip.units import Units
 from tests.gp_structures import (
     CU,
     batch_of,
@@ -262,6 +263,23 @@ def test_block_without_distances_is_fixed_with_warning() -> None:
         assert bool(fixed[b]) == (b in empty)
         if b in empty:
             assert float(rbf.lengthscale.value[b]) == 1.0
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+def test_constant_features_keep_explicit_lengthscale(fixed: bool) -> None:
+    lengthscale = Hyperparameter(12.0, bounds=(2.0, 20.0), fixed=fixed)
+    units = Units(
+        torch.zeros(2, 1, dtype=torch.float64),
+        torch.ones(2, dtype=torch.float64),
+        torch.arange(2),
+        torch.ones(2, dtype=torch.int64),
+        2,
+    )
+    with pytest.warns(UserWarning, match="no non-zero distance"):
+        RBF(lengthscale=lengthscale).resolve_auto(units, torch.zeros(2))
+    assert float(lengthscale.value.detach()) == pytest.approx(12.0)
+    assert tuple(float(bound) for bound in lengthscale.bounds) == (2.0, 20.0)
+    assert bool(lengthscale.fixed)
 
 
 def test_auto_bounds_follow_the_data() -> None:

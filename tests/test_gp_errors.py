@@ -171,3 +171,35 @@ def test_fewer_than_two_labelled_structures() -> None:
     batch = batch_of([cells[0]] + [unlabelled(a) for a in cells[1:]], fz.cutoff)
     with pytest.raises(ValueError):
         ExactInference().fit(atomic_model(), batch, optimize=False)
+
+
+def test_zero_residual_auto_scales() -> None:
+    model = global_model()
+    atoms = lj_clusters(3, seed=3)
+    for structure in atoms:
+        structure.calc = SinglePointCalculator(structure, energy=0.0)
+    train = batch_of(atoms, model.featurizer.cutoff)
+    posterior = ExactInference().fit(model, train, optimize=False)
+    assert torch.isfinite(ExactInference().log_marginal_likelihood(model, train))
+    result = posterior.predict(train)
+    assert torch.count_nonzero(result["energy"]) == 0
+    assert torch.count_nonzero(result["forces"]) == 0
+
+
+def test_fitted_model_state_round_trip() -> None:
+    source = global_model()
+    train = batch_of(lj_clusters(3, seed=3), source.featurizer.cutoff)
+    inference = ExactInference()
+    inference.fit(source, train, optimize=False)
+    checkpoint = {name: tensor.clone() for name, tensor in source.state_dict().items()}
+    restored = global_model()
+    restored.load_state_dict(checkpoint)
+    torch.testing.assert_close(
+        inference.log_marginal_likelihood(restored, train),
+        inference.log_marginal_likelihood(source, train),
+    )
+    testing = batch_of(lj_clusters(2, seed=4), source.featurizer.cutoff)
+    torch.testing.assert_close(
+        restored.mean(testing, testing.pos, testing.cell),
+        source.mean(testing, testing.pos, testing.cell),
+    )
